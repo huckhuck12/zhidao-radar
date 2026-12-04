@@ -1,0 +1,6 @@
+*
+!*.py
+!requirements.txt
+!data/
+data/*
+!data/*.example.json

@@ -1,0 +1,7 @@
+[Unit]
+Description=Update the zhidao-radar container
+
+[Service]
+Type=oneshot
+ExecStart=/bin/bash %h/.local/share/zhidao-radar/update.sh
+TimeoutStartSec=8min

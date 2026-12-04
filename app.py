@@ -129,6 +129,8 @@ def _collect_in_subprocess(payload: dict, on_progress=None):
 with st.sidebar:
     st.title("⚙️ 配置中心")
     st.caption("所有设置会自动保存到 data/settings.json")
+    if revision := os.getenv("APP_REVISION"):
+        st.caption(f"运行版本 `{revision[:12]}`")
 
     settings = st.session_state["settings"]
 

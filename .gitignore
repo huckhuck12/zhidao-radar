@@ -23,6 +23,9 @@ data/login_state.json
 data/pan_cookies.json
 data/.collect_payload.json
 data/.collect_result.json
+deploy/data/
+deploy/.update.lock
+deploy/.failed-image
 
 # IDE
 .idea/

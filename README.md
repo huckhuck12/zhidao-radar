@@ -42,6 +42,31 @@ venv\Scripts\streamlit run app.py
 
 浏览器打开 http://localhost:8501
 
+## Docker 自动部署
+
+推送到 `main` 后，GitHub Actions 构建镜像并检查面板和 Chromium 能否启动。成功后发布提交号标签并更新 `ghcr.io/huckhuck12/zhidao-radar:main`。服务器每分钟拉取，健康检查失败时恢复上一镜像。配置、资源和登录会话均保存在服务器的部署目录 `data/` 下。
+
+首次设置时，用能执行 `docker compose` 的 Linux 用户，从仓库根目录运行以下命令。如果 GHCR 镜像是私有的，请先以该用户登录 `ghcr.io`，使用有 `read:packages` 权限且可读取该包的 GitHub 凭据。
+
+```bash
+install -d -m 700 ~/.local/share/zhidao-radar ~/.config/systemd/user
+install -m 600 deploy/compose.yaml deploy/update.sh ~/.local/share/zhidao-radar/
+install -m 644 deploy/zhidao-radar-update.{service,timer} ~/.config/systemd/user/
+systemctl --user daemon-reload
+systemctl --user start zhidao-radar-update.service
+systemctl --user enable --now zhidao-radar-update.timer
+loginctl enable-linger "$(id -un)"
+```
+
+面板绑定服务器的 `127.0.0.1:8501`。可通过 SSH 本地转发访问，或接入带身份验证的反向代理。面板侧边栏显示运行的提交号。
+
+```bash
+journalctl --user -u zhidao-radar-update.service -n 50
+curl -fsS http://127.0.0.1:8501/_stcore/health
+```
+
+健康检查失败的镜像会等下一次发布。如果服务器上的故障已修复，删除部署目录下的 `.failed-image` 即可重试。面板和 Python 代码随镜像更新。修改 `deploy/` 中的主机配置后，重新执行首次设置里的安装命令。
+
 ## 📂 项目结构
 
 ```

@@ -1,0 +1,11 @@
+services:
+  radar:
+    image: ${APP_IMAGE:?Run update.sh to select the image}
+    restart: unless-stopped
+    init: true
+    shm_size: 256m
+    user: '${APP_UID:-1000}:${APP_GID:-1000}'
+    ports:
+      - '127.0.0.1:8501:8501'
+    volumes:
+      - ./data:/app/data
