@@ -44,9 +44,9 @@ venv\Scripts\streamlit run app.py
 
 ## Docker 自动部署
 
-推送到 `main` 后，GitHub Actions 构建镜像并检查面板和 Chromium 能否启动。成功后发布提交号标签并更新 `ghcr.io/huckhuck12/zhidao-radar:main`。服务器每分钟拉取，健康检查失败时恢复上一镜像。配置、资源和登录会话均保存在服务器的部署目录 `data/` 下。
+推送到 `main` 后，GitHub Actions 构建镜像并检查面板和 Chromium 能否启动，通过后将对应提交的镜像发布到 GitHub Releases。服务器每分钟检查新版本，健康检查失败时恢复上一镜像。配置、资源和登录会话均保存在服务器的部署目录 `data/` 下。
 
-首次设置时，用能执行 `docker compose` 的 Linux 用户，从仓库根目录运行以下命令。如果 GHCR 镜像是私有的，请先以该用户登录 `ghcr.io`，使用有 `read:packages` 权限且可读取该包的 GitHub 凭据。
+首次设置时，用能执行 `docker compose` 的 Linux x86-64 用户，从仓库根目录运行以下命令。服务器需要能访问 GitHub Releases。
 
 ```bash
 install -d -m 700 ~/.local/share/zhidao-radar ~/.config/systemd/user

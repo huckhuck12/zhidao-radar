@@ -3,14 +3,14 @@ set -euo pipefail
 umask 077
 cd -- "$(dirname -- "$0")"
 
-registry_image=${REGISTRY_IMAGE:-ghcr.io/huckhuck12/zhidao-radar:main}
+releases_url=https://github.com/huckhuck12/zhidao-radar/releases
 export APP_UID=$(id -u) APP_GID=$(id -g)
 mkdir -p data
 exec 9>.update.lock
 flock -n 9 || exit 0
 
 compose=(docker compose --project-name zhidao-radar --file compose.yaml)
-export APP_IMAGE=$registry_image
+export APP_IMAGE=zhidao-radar:candidate
 current=$("${compose[@]}" ps --all --quiet radar)
 previous=''
 if [[ -n "$current" ]]; then
@@ -22,8 +22,23 @@ if [[ -n "$current" ]]; then
     fi
 fi
 
-docker pull "$registry_image"
-candidate=$(docker image inspect --format '{{.Id}}' "$registry_image")
+release_url=$(curl -fsSLI --connect-timeout 10 --max-time 30 \
+    --output /dev/null --write-out '%{url_effective}' "$releases_url/latest")
+if [[ "$release_url" != "$releases_url/tag/"* || ! ${release_url##*/} =~ ^radar-([0-9a-f]{40})$ ]]; then
+    echo "Unexpected release URL: $release_url" >&2
+    exit 1
+fi
+revision=${BASH_REMATCH[1]}
+image=zhidao-radar:$revision
+if ! docker image inspect "$image" >/dev/null 2>&1; then
+    curl -fsSL --connect-timeout 10 --max-time 300 \
+        "$releases_url/download/radar-$revision/zhidao-radar-linux-amd64.tar.gz" | docker load
+fi
+if [[ $(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$image") != "$revision" ]]; then
+    echo "Image revision does not match release $revision" >&2
+    exit 1
+fi
+candidate=$(docker image inspect --format '{{.Id}}' "$image")
 if [[ "$candidate" == "$previous" && -n "$current" ]] &&
     [[ $(docker inspect --format '{{.State.Health.Status}}' "$current") == healthy ]]; then
     exit 0
