@@ -8,7 +8,8 @@ LABEL org.opencontainers.image.revision=${APP_REVISION}
 
 WORKDIR /app
 COPY requirements.txt ./
-RUN python -m pip install --no-cache-dir -r requirements.txt python-dupan==0.0.1.3.8 \
+RUN apt-get update && apt-get install -y --no-install-recommends libatomic1 libgomp1 \
+    && python -m pip install --no-cache-dir -r requirements.txt python-dupan==0.0.1.3.8 \
     && python -m playwright install --with-deps chromium \
     && rm -rf /var/lib/apt/lists/*
 
