@@ -21,13 +21,29 @@ def _database():
                 provider TEXT NOT NULL DEFAULT 'quark',
                 candidate TEXT NOT NULL DEFAULT '',
                 share_url TEXT NOT NULL DEFAULT '',
-                answered INTEGER NOT NULL DEFAULT 0
+                answered INTEGER NOT NULL DEFAULT 0,
+                asked_at TEXT NOT NULL DEFAULT '',
+                answer_count INTEGER
             )
         """)
+        columns = {column["name"] for column in db.execute("PRAGMA table_info(requests)")}
+        for name, definition in (("asked_at", "TEXT NOT NULL DEFAULT ''"), ("answer_count", "INTEGER")):
+            if name not in columns:
+                try:
+                    db.execute(f"ALTER TABLE requests ADD COLUMN {name} {definition}")
+                except sqlite3.OperationalError:
+                    if name not in {column["name"] for column in db.execute("PRAGMA table_info(requests)")}:
+                        raise
         db.execute("""
             CREATE TABLE IF NOT EXISTS candidate_codes (
                 url TEXT PRIMARY KEY REFERENCES requests(url),
                 password TEXT NOT NULL
+            )
+        """)
+        db.execute("""
+            CREATE TABLE IF NOT EXISTS drive_accounts (
+                provider TEXT PRIMARY KEY,
+                account TEXT NOT NULL
             )
         """)
         yield db
@@ -36,9 +52,13 @@ def _database():
 def record_requests(questions):
     with _database() as db:
         db.executemany("""
-            INSERT INTO requests (url, title, snippet, source) VALUES (?, ?, ?, ?)
-            ON CONFLICT(url) DO UPDATE SET title = excluded.title, snippet = excluded.snippet
-        """, ((q.url, q.title, q.snippet, q.source) for q in questions))
+            INSERT INTO requests (url, title, snippet, source, asked_at, answer_count) VALUES (?, ?, ?, ?, ?, ?)
+            ON CONFLICT(url) DO UPDATE SET
+                title = excluded.title,
+                snippet = excluded.snippet,
+                asked_at = COALESCE(NULLIF(excluded.asked_at, ''), requests.asked_at),
+                answer_count = COALESCE(excluded.answer_count, requests.answer_count)
+        """, ((q.url, q.title, q.snippet, q.source, q.asked_at, q.answer_count) for q in questions))
 
 
 def list_requests():
@@ -46,15 +66,36 @@ def list_requests():
         return db.execute("""
             SELECT requests.*, COALESCE(candidate_codes.password, '') AS candidate_password
             FROM requests LEFT JOIN candidate_codes USING (url)
-            ORDER BY answered, requests.rowid DESC
+            ORDER BY CASE WHEN answered = 1 THEN 3 WHEN requests.answer_count = 0 THEN 0
+                          WHEN requests.answer_count IS NULL THEN 1 ELSE 2 END,
+                     requests.asked_at DESC, requests.rowid DESC
         """).fetchall()
+
+
+def answer_status(answer_count):
+    if answer_count is None:
+        return "原帖答复未知"
+    return "原帖无人回答" if answer_count == 0 else f"原帖已有 {answer_count} 条答复"
+
+
+def drive_accounts():
+    with _database() as db:
+        return dict(db.execute("SELECT provider, account FROM drive_accounts").fetchall())
+
+
+def set_drive_account(provider, account):
+    with _database() as db:
+        db.execute("""
+            INSERT INTO drive_accounts (provider, account) VALUES (?, ?)
+            ON CONFLICT(provider) DO UPDATE SET account = excluded.account
+        """, (provider, account))
 
 
 def record_candidate(url, provider, candidate, password=""):
     with _database() as db:
         updated = db.execute("""
             UPDATE requests SET provider = ?, candidate = ?
-            WHERE url = ? AND share_url = '' AND answered = 0
+            WHERE url = ? AND answered = 0
         """, (provider, candidate, url)).rowcount
         if updated:
             db.execute("""

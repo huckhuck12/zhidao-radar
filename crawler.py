@@ -21,6 +21,7 @@ import random
 import re
 import time
 from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import List, Optional
 from urllib.parse import parse_qs, quote, urlsplit
@@ -74,20 +75,78 @@ EXTRACT_JS = r"""
 
 # 详情页：标题 + 正文（知道 / 贴吧都覆盖）
 DETAIL_JS = r"""
-() => {
+(source) => {
   const h1 = document.querySelector('h1[class*="title"], h1, .core_title_txt');
   const body = document.querySelector(
     '.question-content, [class*="question-desc"], .ask-f-desc, .q-content, .rich-content-container, '
     + '.d_post_content, .post_content, .p_content'
   );
   const meta = document.querySelector('meta[name="description"]');
+  const value = (node) => node?.getAttribute('datetime') || node?.getAttribute('content') || node?.textContent?.trim() || '';
+  let askedAt = '';
+  let answerCount = '';
+  if (source === 'tieba') {
+    const firstPost = document.querySelector('#j_p_postlist .l_post');
+    if (firstPost) {
+      try {
+        const data = JSON.parse(firstPost.getAttribute('data-field') || '{}');
+        if (Number(data.content?.post_no) === 1) {
+          const tail = Array.from(firstPost.querySelectorAll('.post-tail-wrap .tail-info'));
+          askedAt = data.content?.date || tail.map(value).find(text => /^\d{4}-/.test(text)) || '';
+        }
+      } catch {}
+    }
+  } else {
+    const question = document.querySelector('[itemtype$="/Question"]');
+    askedAt = value(question?.querySelector('[itemprop="datePublished"]'))
+      || value(document.querySelector('.ask-time, #ask-time, .question-time'));
+    answerCount = value(question?.querySelector('[itemprop="answerCount"]'))
+      || value(document.querySelector('meta[itemprop="answerCount"]'));
+    for (const node of document.querySelectorAll('script[type="application/ld+json"]')) {
+      try {
+        const data = JSON.parse(node.textContent);
+        const entries = Array.isArray(data) ? data : (data['@graph'] || [data]);
+        const entry = entries.find(item => item?.['@type'] === 'QAPage')?.mainEntity;
+        const entity = Array.isArray(entry) ? entry[0] : entry;
+        if (entity?.['@type'] === 'Question') {
+          askedAt ||= entity.datePublished || '';
+          answerCount ||= String(entity.answerCount ?? '');
+        }
+      } catch {}
+    }
+  }
   return {
     title: h1 ? (h1.innerText || '').trim() : '',
     body: body ? (body.innerText || '').trim() : '',
-    meta: meta ? (meta.content || '').trim() : ''
+    meta: meta ? (meta.content || '').trim() : '',
+    asked_at: askedAt,
+    answer_count: answerCount
   };
 }
 """
+
+
+def _normalize_question_time(value: str) -> str:
+    match = re.search(
+        r"(?<!\d)(\d{4})[-/.年](\d{1,2})[-/.月](\d{1,2})日?"
+        r"(?:[ T]+(\d{1,2}):(\d{2})(?::(\d{2}))?(?:\.\d+)?(Z|[+-]\d{2}:?\d{2})?)?",
+        value,
+    )
+    if not match:
+        return ""
+    year, month, day, hour, minute, second, offset = match.groups()
+    try:
+        date = datetime(int(year), int(month), int(day), int(hour or 0), int(minute or 0), int(second or 0))
+        if offset:
+            source_tz = timezone.utc
+            if offset != "Z":
+                digits = offset[1:].replace(":", "")
+                delta = timedelta(hours=int(digits[:2]), minutes=int(digits[2:]))
+                source_tz = timezone(delta if offset[0] == "+" else -delta)
+            date = date.replace(tzinfo=source_tz).astimezone(timezone(timedelta(hours=8)))
+        return date.strftime("%Y-%m-%d %H:%M" if hour else "%Y-%m-%d")
+    except ValueError:
+        return ""
 
 
 @dataclass
@@ -101,6 +160,8 @@ class Question:
     # 分类/匹配后填充
     is_resource: bool = False
     matched_keywords: List[str] = field(default_factory=list)
+    asked_at: str = ""
+    answer_count: int | None = None
 
     def __post_init__(self):
         if not self.qid:
@@ -123,6 +184,8 @@ class Question:
             "source_name": SOURCES.get(self.source, {}).get("name", self.source),
             "is_resource": self.is_resource,
             "matched_keywords": ",".join(self.matched_keywords),
+            "asked_at": self.asked_at,
+            "answer_count": self.answer_count,
         }
 
 
@@ -390,9 +453,10 @@ class Crawler:
     # ------------------------------------------------------------------
     async def enrich(self, qs: List[Question], concurrency: int = 3) -> List[Question]:
         """摘要为空的问题补抓详情页正文"""
-        targets = [q for q in qs if not q.snippet or len(q.title) < 4]
+        targets = [q for q in qs if not q.asked_at or not q.snippet or len(q.title) < 4
+                   or (q.source == "zhidao" and q.answer_count is None)]
         if not targets:
-            self._log("所有问题都已有摘要，无需补详情", "debug")
+            self._log("已有原帖信息，无需补详情", "debug")
             return qs
 
         self._log(f"需要补详情 {len(targets)}/{len(qs)} 条", "info")
@@ -409,12 +473,16 @@ class Crawler:
                     stage = f"{SOURCES[q.source]['name']}详情页"
                     if await self._check_restriction(page, response, stage, q.url):
                         return
-                    data = await page.evaluate(DETAIL_JS)
+                    data = await page.evaluate(DETAIL_JS, q.source)
+                    if asked_at := _normalize_question_time(str(data.get("asked_at") or "")):
+                        q.asked_at = asked_at
+                    if str(data.get("answer_count", "")).isdecimal():
+                        q.answer_count = int(data["answer_count"])
                     t = (data.get("title") or "").strip()
                     if len(t) >= 4:
                         q.title = t
                     body = (data.get("body") or "").strip() or (data.get("meta") or "").strip()
-                    if body:
+                    if body and not q.snippet:
                         q.snippet = " ".join(body.split())[:400]
                 except Exception as e:
                     done["fail"] += 1
@@ -426,8 +494,8 @@ class Crawler:
                         self._log(f"  详情进度 {done['n']}/{len(targets)}", "debug")
 
         await asyncio.gather(*[one(q) for q in targets])
-        ok = sum(1 for q in targets if q.snippet)
-        self._log(f"详情完成：{ok}/{len(targets)} 条拿到正文，失败 {done['fail']} 条", "info")
+        dated = sum(1 for q in targets if q.asked_at)
+        self._log(f"详情完成：{dated}/{len(targets)} 条取得提问时间，失败 {done['fail']} 条", "info")
         return qs
 
 

@@ -28,8 +28,8 @@ from classifier import QuestionClassifier
 from resources import ResourceDB, Resource
 from crawler import Question, SOURCES
 from answerer import Answerer, AnswerLog
-from resource_workflow import render_workflow
-from work_queue import record_requests
+from resource_workflow import render_workflow, share_from_account
+from work_queue import answer_status, drive_accounts, record_requests
 from collection_job import CollectionJob
 
 # ---------------------------------------------------------------------------
@@ -70,6 +70,8 @@ def _questions_from_rows(rows):
             title=r.get("title", ""),
             snippet=r.get("snippet", ""),
             source_query=r.get("source_query", ""),
+            asked_at=r.get("asked_at", ""),
+            answer_count=r.get("answer_count"),
             source=r.get("source", "zhidao"),
         )
         q.matched_keywords = [k for k in r.get("matched_keywords", "").split(",") if k]
@@ -392,7 +394,10 @@ with tab1:
 
     # 表格展示（按来源分 Tab）
     if st.session_state["questions"]:
-        df = pd.DataFrame([q.to_dict() for q in st.session_state["questions"]])
+        questions = sorted(st.session_state["questions"], key=lambda q: q.asked_at, reverse=True)
+        questions.sort(key=lambda q: 0 if q.answer_count == 0 else 1 if q.answer_count is None else 2)
+        df = pd.DataFrame([{**q.to_dict(), "答复状态": answer_status(q.answer_count)} for q in questions])
+        df["提问时间"] = df["asked_at"].replace("", "未知")
         df["分类"] = df.apply(
             lambda r: "🚫 广告贴" if classifier.is_ad_share(r["title"])
             else ("🔴 资源需求" if r["is_resource"] else "⚪ 其他"),
@@ -415,7 +420,7 @@ with tab1:
             with c1:
                 st.download_button(
                     "⬇️ 下载 CSV（全部来源）",
-                    data=df[["分类", "source_name", "title", "source_query", "matched_keywords", "url"]]
+                    data=df[["分类", "source_name", "title", "提问时间", "答复状态", "source_query", "matched_keywords", "url"]]
                     .rename(columns={
                         "source_name": "来源", "title": "问题标题",
                         "source_query": "搜索词", "matched_keywords": "命中关键词", "url": "链接",
@@ -428,7 +433,7 @@ with tab1:
                 st.download_button(
                     "⬇️ 下载 JSON（含正文）",
                     data=json.dumps(
-                        [q.to_dict() for q in st.session_state["questions"]],
+                        [q.to_dict() for q in questions],
                         ensure_ascii=False, indent=2,
                     ).encode("utf-8"),
                     file_name=f"questions_{time.strftime('%Y%m%d_%H%M')}.json",
@@ -442,7 +447,7 @@ with tab1:
         for tab, (name, _) in zip(tabs, src_counts.items()):
             with tab:
                 sub = df[df["source_name"] == name]
-                show = sub[["分类", "title", "source_query", "matched_keywords", "url"]].rename(
+                show = sub[["分类", "title", "提问时间", "答复状态", "source_query", "matched_keywords", "url"]].rename(
                     columns={"title": "问题标题", "source_query": "搜索词",
                              "matched_keywords": "命中关键词", "url": "链接"}
                 )
@@ -560,12 +565,13 @@ def _render_answer_tab():
                 f"，自动答题暂不支持，将跳过。"
             )
 
+        accounts = drive_accounts()
         pairs = []
         for q in can_answer_qs:
-            matches = res_db.match(f"{q.title} {q.snippet}", top_k=1)
-            if matches:
-                res, score = matches[0]
-                pairs.append((q, res, score))
+            matches = res_db.match(f"{q.title} {q.snippet}", top_k=len(res_db.resources))
+            match = next(((res, score) for res, score in matches if share_from_account(res, accounts)), None)
+            if match:
+                pairs.append((q, *match))
         st.session_state["matched_pairs"] = pairs
 
         st.write(f"共 **{len(st.session_state['resource_qs'])}** 条资源需求问题，"

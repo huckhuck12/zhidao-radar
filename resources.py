@@ -24,6 +24,7 @@ class Resource:
     url: str
     password: str
     note: str
+    account: str = ""
 
     def to_row(self) -> dict:
         return asdict(self)
@@ -61,6 +62,7 @@ class ResourceDB:
                     url=item.get("url", ""),
                     password=item.get("password", ""),
                     note=item.get("note", ""),
+                    account=item.get("account", ""),
                 ))
         except Exception:
             pass

@@ -43,6 +43,24 @@ def _share_provider(url):
     return None
 
 
+def share_from_account(resource, accounts):
+    provider = _share_provider(resource.url)
+    return bool(provider and resource.account and resource.account == accounts.get(provider))
+
+
+def _share_identity(url):
+    provider = _share_provider(url)
+    if provider:
+        parsed = urlsplit(url)
+        share_id = parse_qs(parsed.query).get("surl", [""])[0] if parsed.path == "/share/init" else (
+            parsed.path.rstrip("/").rsplit("/", 1)[-1]
+        )
+        if provider == "baidu" and parsed.path != "/share/init":
+            share_id = share_id.removeprefix("1")
+        return provider, share_id
+    return None
+
+
 def _search_pansou(keyword, provider):
     response = httpx.get(os.getenv("PANSOU_SEARCH_URL") or PANSOU_API,
                          params={"kw": keyword, "cloud_types": provider, "res": "merge"},
@@ -122,7 +140,7 @@ def _render_pansou(task, provider, label):
         st.warning("这道题已有分享链接或已完成，请刷新后再查看。")
 
 
-def _choose_resource(task, provider, resources):
+def _choose_resource(task, provider, resources, account):
     url = task["url"]
     label, host = PROVIDERS[provider]
     matches = [resource for resource, _ in resources.match(f"{task['title']} {task['snippet']}",
@@ -131,9 +149,14 @@ def _choose_resource(task, provider, resources):
     if matches:
         index = st.selectbox("资源库匹配", range(len(matches)),
                              format_func=lambda i: matches[i].category, key=f"match:{url}:{provider}")
-        if st.button("使用此资源"):
-            work_queue.attach_resource(url, provider, matches[index].url)
-            st.rerun()
+        matched = matches[index]
+        if share_from_account(matched, {provider: account}):
+            if st.button("使用已转存的分享"):
+                work_queue.attach_resource(url, provider, matched.url)
+                st.rerun()
+        elif st.button("选为转存候选"):
+            if work_queue.record_candidate(url, provider, matched.url, matched.password):
+                st.rerun()
 
     _render_pansou(task, provider, label)
 
@@ -156,35 +179,60 @@ def _choose_resource(task, provider, resources):
     search_query = urlencode({"wd": f"site:{host} {task['title']}"})
     st.link_button(f"搜索{label}分享", f"https://www.baidu.com/s?{search_query}")
     st.link_button(f"打开{label}", f"https://{host}/")
-    st.caption(f"在{label}完成转存或上传，创建分享链接后填在这里。")
+    if not account:
+        st.info(f"请先在上方指定{label}账号。")
+        return
+    st.caption(f"在{label}登录「{account}」，先转存或上传，再从该账号创建分享。")
     with st.form(f"saved-resource:{url}:{provider}"):
         share_url = st.text_input(f"我的{label}分享链接")
         password = st.text_input("提取码（选填）")
         name = st.text_input("资源名称", value=task["title"])
         keywords = st.text_input("资源库关键词（用逗号分隔）", value=task["title"])
+        saved_to_account = st.checkbox(f"文件已保存到「{account}」，并由该账号创建分享")
         if st.form_submit_button("保存分享并生成回答", type="primary"):
             share_url = share_url.strip()
             if _share_provider(share_url) != provider or not name.strip():
                 st.error(f"请输入有效的{label}分享链接和资源名称。")
                 return
+            if not saved_to_account:
+                st.error("请先完成转存和分享，再确认保存。")
+                return
+            if _share_identity(share_url) in {_share_identity(task["candidate"]), _share_identity(task["share_url"])}:
+                st.error("请填写从指定账号新建的分享链接。")
+                return
             tags = [tag.strip() for tag in re.split(r"[,，]", keywords) if tag.strip()]
             embedded_password = parse_qs(urlsplit(share_url).query).get("pwd", [""])[0]
-            resources.save_share(Resource(name.strip(), tags, share_url, password.strip() or embedded_password, ""))
+            resources.save_share(Resource(name.strip(), tags, share_url, password.strip() or embedded_password, "",
+                                          account=account))
             work_queue.attach_resource(url, provider, share_url)
             st.rerun()
 
 
 def render_workflow():
     st.header("资源处理")
+    accounts = work_queue.drive_accounts()
+    with st.expander("指定网盘账号"):
+        with st.form("drive_accounts"):
+            account_fields = {
+                key: st.text_input(f"{label}账号标识", value=accounts.get(key, ""),
+                                   help="填写你能在网盘页面辨认的昵称或账号备注。", max_chars=100)
+                for key, (label, _) in PROVIDERS.items()
+            }
+            if st.form_submit_button("保存网盘账号"):
+                for provider, account in account_fields.items():
+                    work_queue.set_drive_account(provider, account.strip())
+                st.rerun()
     tasks = {row["url"]: row for row in work_queue.list_requests()}
     if not tasks:
         st.info("先在「问题检索」里采集求资源的问题。")
         return
 
     url = st.selectbox("采集到的问题", list(tasks), key="workflow_question", format_func=lambda key:
-                       f"{'已回答' if tasks[key]['answered'] else '待处理'} · {tasks[key]['title']}")
+                       f"{'已回答' if tasks[key]['answered'] else work_queue.answer_status(tasks[key]['answer_count'])}"
+                       f" · {tasks[key]['asked_at'] or '提问时间未知'} · {tasks[key]['title']}")
     task = tasks[url]
     st.link_button("打开原问题", url)
+    st.caption(f"提问时间 {task['asked_at'] or '未知'}")
     if task["snippet"]:
         st.caption(task["snippet"])
 
@@ -195,7 +243,7 @@ def render_workflow():
     resources = ResourceDB()
     share_url = task["share_url"]
     resource = next((item for item in resources.resources if item.url == share_url), None) if share_url else None
-    if resource:
+    if resource and share_from_account(resource, accounts):
         st.code(resource.build_answer_text(task["title"]), language="text")
         st.caption("复制上面的回答，到原问题页面提交。确认发布后再标记完成。")
         if st.button("标记为已回答"):
@@ -207,5 +255,5 @@ def render_workflow():
                             index=list(PROVIDERS).index(task["provider"]),
                             format_func=lambda key: PROVIDERS[key][0], key=f"provider:{url}")
     if share_url:
-        st.warning("原关联的分享链接已从资源库移除，请重新保存。")
-    _choose_resource(task, provider, resources)
+        st.warning("请核对原关联资源，并保存指定账号创建的分享。")
+    _choose_resource(task, provider, resources, accounts.get(provider, ""))
