@@ -6,11 +6,15 @@
 """
 
 import json
+import os
+import tempfile
 from dataclasses import dataclass, asdict
 from pathlib import Path
+from threading import Lock
 from typing import List
 
 RESOURCE_DB_PATH = Path("data/resources.json")
+_RESOURCE_LOCK = Lock()
 
 
 @dataclass
@@ -64,11 +68,17 @@ class ResourceDB:
     # ------------------------------------------------------------------
     def save(self):
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        self.path.write_text(
-            json.dumps({"resources": [r.to_row() for r in self.resources]},
-                       ensure_ascii=False, indent=2),
-            encoding="utf-8",
-        )
+        temp_path = None
+        try:
+            with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=self.path.parent,
+                                             delete=False) as stream:
+                temp_path = Path(stream.name)
+                json.dump({"resources": [r.to_row() for r in self.resources]}, stream,
+                          ensure_ascii=False, indent=2)
+            os.replace(temp_path, self.path)
+        finally:
+            if temp_path is not None:
+                temp_path.unlink(missing_ok=True)
 
     # ------------------------------------------------------------------
     def match(self, question_text: str, top_k: int = 3) -> List[tuple[Resource, int]]:
@@ -85,18 +95,40 @@ class ResourceDB:
     # CRUD（面板增删改查用）
     # ------------------------------------------------------------------
     def add(self, resource: Resource):
-        self.resources.append(resource)
-        self.save()
+        with _RESOURCE_LOCK:
+            self.load()
+            self.resources.append(resource)
+            self.save()
+
+    def save_share(self, resource: Resource):
+        """Save a share by URL so repeating the workflow does not duplicate it."""
+        with _RESOURCE_LOCK:
+            self.load()
+            for index, saved in enumerate(self.resources):
+                if saved.url == resource.url:
+                    self.resources[index] = resource
+                    break
+            else:
+                self.resources.append(resource)
+            self.save()
 
     def delete(self, index: int):
-        if 0 <= index < len(self.resources):
-            self.resources.pop(index)
-            self.save()
+        with _RESOURCE_LOCK:
+            if 0 <= index < len(self.resources):
+                selected = self.resources[index]
+                self.load()
+                if selected in self.resources:
+                    self.resources.remove(selected)
+                    self.save()
 
     def update(self, index: int, resource: Resource):
-        if 0 <= index < len(self.resources):
-            self.resources[index] = resource
-            self.save()
+        with _RESOURCE_LOCK:
+            if 0 <= index < len(self.resources):
+                selected = self.resources[index]
+                self.load()
+                if selected in self.resources:
+                    self.resources[self.resources.index(selected)] = resource
+                    self.save()
 
     def as_dicts(self) -> list[dict]:
         return [r.to_row() for r in self.resources]

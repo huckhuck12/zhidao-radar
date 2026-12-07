@@ -28,6 +28,8 @@ from classifier import QuestionClassifier
 from resources import ResourceDB, Resource
 from crawler import Question, SOURCES
 from answerer import Answerer, AnswerLog
+from resource_workflow import render_workflow
+from work_queue import record_requests
 
 # ---------------------------------------------------------------------------
 # 全局状态初始化
@@ -339,8 +341,8 @@ def render_logs(key: str, height: int = 320):
 # Tab 1 —— 问题检索
 # ---------------------------------------------------------------------------
 
-tab1, tab2, tab3, tab4 = st.tabs([
-    "🔍 问题检索", "📚 资源库", "🚀 自动答题", "📊 统计仪表盘"
+tab1, workflow_tab, tab2, tab3, tab4 = st.tabs([
+    "🔍 问题检索", "资源处理", "📚 资源库", "🚀 自动答题", "📊 统计仪表盘"
 ])
 
 # ============================================================
@@ -414,6 +416,8 @@ with tab1:
                         for kw in q.matched_keywords:
                             kw_counter[kw] = kw_counter.get(kw, 0) + 1
 
+                if resource_qs:
+                    record_requests(resource_qs)
                 st.session_state["questions"] = list(qs)
                 st.session_state["resource_qs"] = resource_qs
 
@@ -528,7 +532,11 @@ with tab1:
 # ============================================================
 # Tab 2 —— 资源库管理
 # ============================================================
+with workflow_tab:
+    render_workflow()
+
 with tab2:
+    res_db.load()
     st.header("📚 资源库管理")
     st.caption("所有资源保存在 data/resources.json，答题时按问题关键词自动匹配")
 
