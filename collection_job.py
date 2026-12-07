@@ -1,0 +1,73 @@
+"""Run and stop a single collector independently of the Streamlit session."""
+
+import json
+import os
+import signal
+import subprocess
+import sys
+import threading
+import time
+from collections import deque
+from contextlib import suppress
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+
+class CollectionJob:
+    def __init__(self, payload):
+        self.messages = deque(maxlen=100)
+        self.outcome = None
+        self.error = None
+        self.stop_requested = threading.Event()
+        self.thread = threading.Thread(target=self._run, args=(payload,), daemon=True)
+
+    def _read_logs(self, reader):
+        for line in reader.readlines():
+            level, separator, message = line.rstrip().partition("\t")
+            if not separator or level not in {"debug", "info", "success", "warn", "error"}:
+                level, message = "debug", line.rstrip()
+            self.messages.append({"level": level, "msg": message, "ts": time.time()})
+
+    def _run(self, payload):
+        try:
+            with TemporaryDirectory() as directory:
+                request = Path(directory) / "request.json"
+                result = request.with_name("result.json")
+                stop_file = request.with_name("stop")
+                output = request.with_name("worker.log")
+                request.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+                with output.open("w", encoding="utf-8") as writer, output.open(encoding="utf-8", errors="replace") as reader:
+                    with subprocess.Popen(
+                        [sys.executable, str(Path(__file__).with_name("collect_cli.py")),
+                         str(request), str(result), str(stop_file)],
+                        stdout=writer, stderr=subprocess.STDOUT, start_new_session=os.name != "nt",
+                        env={**os.environ, "PYTHONUNBUFFERED": "1", "PYTHONIOENCODING": "utf-8"},
+                    ) as process:
+                        deadline = None
+                        while process.poll() is None:
+                            self._read_logs(reader)
+                            if self.stop_requested.is_set() and deadline is None:
+                                stop_file.touch()
+                                deadline = time.monotonic() + 5
+                            if deadline is not None and time.monotonic() >= deadline:
+                                if os.name == "nt":
+                                    subprocess.run(["taskkill", "/PID", str(process.pid), "/T", "/F"],
+                                                   capture_output=True, timeout=5, check=False)
+                                    if process.poll() is None:
+                                        process.kill()
+                                else:
+                                    with suppress(ProcessLookupError):
+                                        os.killpg(process.pid, signal.SIGKILL)
+                                break
+                            time.sleep(0.15)
+                        process.wait()
+                        self._read_logs(reader)
+
+                if result.exists():
+                    self.outcome = json.loads(result.read_text(encoding="utf-8"))
+                elif self.stop_requested.is_set():
+                    self.outcome = {"status": "stopped", "rows": []}
+                else:
+                    raise RuntimeError(f"采集进程退出（code={process.returncode}）")
+        except Exception as exc:
+            self.error = str(exc)

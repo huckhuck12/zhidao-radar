@@ -30,6 +30,7 @@ from crawler import Question, SOURCES
 from answerer import Answerer, AnswerLog
 from resource_workflow import render_workflow
 from work_queue import record_requests
+from collection_job import CollectionJob
 
 # ---------------------------------------------------------------------------
 # 全局状态初始化
@@ -48,7 +49,6 @@ def _init_session():
     st.session_state.setdefault("resource_qs", [])     # List[Question] 筛选后
     st.session_state.setdefault("matched_pairs", [])   # [(Question, Resource, score)]
     st.session_state.setdefault("answer_logs", [])     # List[AnswerLog]
-    st.session_state.setdefault("is_collecting", False)
     st.session_state.setdefault("is_answering", False)
     st.session_state.setdefault("mode", "read")        # read | answer
 
@@ -61,55 +61,7 @@ classifier = QuestionClassifier()
 LOGIN_STATE_PATH = Path("data/login_state.json")
 
 
-def _collect_in_subprocess(payload: dict, on_progress=None):
-    """启动独立采集进程，边跑边把日志转发到面板。
-
-    为什么不直接在当前进程跑：Streamlit(Windows) 会把事件循环策略切成
-    Selector，Selector 循环不支持创建子进程，Playwright 会卡死或直接抛
-    NotImplementedError。独立进程由系统默认的 Proactor 循环启动，稳定可用。
-
-    on_progress: 每收到一行日志回调一次，用于刷新页面上的实时日志。
-    """
-    payload_path = Path("data/.collect_payload.json")
-    result_path = Path("data/.collect_result.json")
-    payload_path.parent.mkdir(parents=True, exist_ok=True)
-    payload_path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
-    result_path.unlink(missing_ok=True)
-
-    proc = subprocess.Popen(
-        [sys.executable, "collect_cli.py", str(payload_path), str(result_path)],
-        cwd=str(Path(__file__).resolve().parent),
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        bufsize=1,
-        env={
-            **os.environ,
-            "PYTHONUNBUFFERED": "1",
-            "PYTHONIOENCODING": "utf-8",
-        },
-    )
-    for line in proc.stdout:
-        line = line.rstrip("\n")
-        if not line:
-            continue
-        if "\t" in line:
-            lv, msg = line.split("\t", 1)
-            log(msg, lv if lv in LOG_LEVELS else "info")
-        else:
-            log(line, "debug")
-        if on_progress:
-            on_progress()
-    proc.wait()
-
-    if not result_path.exists():
-        raise RuntimeError(f"采集进程异常退出（code={proc.returncode}）")
-    rows = json.loads(result_path.read_text(encoding="utf-8"))
-    result_path.unlink(missing_ok=True)
-    payload_path.unlink(missing_ok=True)
-
+def _questions_from_rows(rows):
     out = []
     for r in rows:
         q = Question(
@@ -289,6 +241,9 @@ def render_logs(key: str, height: int = 320):
     """渲染日志面板：级别过滤 + 下载（每 2 秒自动刷新，采集/答题时可实时看进度）"""
     with _LOG_LOCK:
         logs = list(LOG_BUFFER)
+    job = _collection_state()["job"] if key == "tab1_logs" else None
+    if job:
+        logs.extend(job.messages.copy())
     if not logs:
         st.caption("暂无日志")
         return
@@ -334,12 +289,85 @@ def render_logs(key: str, height: int = 320):
         if st.button("🧹 清空日志", key=f"{key}_clear", use_container_width=True):
             with _LOG_LOCK:
                 LOG_BUFFER.clear()
+            if job:
+                job.messages.clear()
             st.rerun()
 
 
 # ---------------------------------------------------------------------------
 # Tab 1 —— 问题检索
 # ---------------------------------------------------------------------------
+
+@st.cache_resource
+def _collection_state():
+    return {"lock": threading.Lock(), "job": None}
+
+
+@st.fragment(run_every=1.0)
+def render_collection_controls(settings):
+    state = _collection_state()
+    with state["lock"]:
+        job = state["job"]
+        running = job is not None and job.thread.is_alive()
+        start, stop, clear = st.columns(3)
+        if start.button("🚀 开始采集", disabled=running, type="primary"):
+            job = CollectionJob({
+                "queries": settings["search_queries"],
+                "max_per_query": settings["max_questions_per_query"],
+                "interval": settings["request_interval"],
+                "headless": True,
+                "browser_dir": settings.get("playwright_browser_path", "playwright-browsers"),
+                "profile_dir": "data/browser_profile",
+                "sources": settings.get("sources", ["zhidao"]),
+            })
+            state["job"] = job
+            job.thread.start()
+            st.rerun(scope="app")
+        stopping = job is not None and job.stop_requested.is_set()
+        if stop.button("⏹️ 停止采集", disabled=not running or stopping):
+            job.stop_requested.set()
+            stopping = True
+        if clear.button("🗑️ 清空结果", disabled=running):
+            st.session_state["questions"] = []
+            st.session_state["resource_qs"] = []
+            st.rerun(scope="app")
+
+    if job is not None:
+        if not running and st.session_state.get("seen_collection") is not job:
+            if job.outcome:
+                status = job.outcome["status"]
+                questions = _questions_from_rows(job.outcome["rows"])
+                if questions or status == "completed":
+                    resource_questions = []
+                    for question in questions:
+                        question.is_resource = classifier.is_resource_request(question.title, question.snippet)
+                        question.matched_keywords = classifier.matched_keywords(question.title, question.snippet)
+                        if question.is_resource:
+                            resource_questions.append(question)
+                    if resource_questions:
+                        record_requests(resource_questions)
+                    st.session_state["questions"] = questions
+                    st.session_state["resource_qs"] = resource_questions
+            st.session_state["seen_collection"] = job
+            st.rerun(scope="app")
+
+        if running:
+            st.info("正在停止采集…" if stopping else "采集中，可以随时停止。")
+        elif job.error:
+            st.error(f"采集失败：{job.error}")
+        elif job.outcome["status"] == "blocked":
+            st.warning("百度要求安全验证或拒绝请求，本轮已停止。")
+        elif job.outcome["status"] == "stopped":
+            st.info("已停止采集。")
+        else:
+            st.success("采集完成。")
+        lines = [_fmt_log(entry) for entry in list(job.messages.copy())[-20:]]
+        if lines:
+            st.text("\n".join(lines))
+
+    st.caption(f"已采集 {len(st.session_state['questions'])} 条，"
+               f"其中资源需求 {len(st.session_state['resource_qs'])} 条")
+
 
 tab1, workflow_tab, tab2, tab3, tab4 = st.tabs([
     "🔍 问题检索", "资源处理", "📚 资源库", "🚀 自动答题", "📊 统计仪表盘"
@@ -352,104 +380,7 @@ with tab1:
     st.header("🔍 问题检索")
     st.caption("用左侧配置的搜索词在百度知道上采集问题，自动识别是否为「求资源」类")
 
-    col1, col2 = st.columns([1, 3])
-    with col1:
-        do_collect = st.button(
-            "🚀 开始采集",
-            disabled=st.session_state["is_collecting"],
-            type="primary",
-            use_container_width=True,
-        )
-        do_clear = st.button("🗑️ 清空结果", use_container_width=True)
-    with col2:
-        status_ph = st.empty()
-        stream_ph = st.empty()
-
-    if do_clear:
-        st.session_state["questions"] = []
-        st.session_state["resource_qs"] = []
-        log("已清空采集结果", "info")
-
-    if do_collect:
-        st.session_state["is_collecting"] = True
-        t_start = time.time()
-
-        def _refresh_stream():
-            """把最近 20 条日志实时刷到页面上"""
-            with _LOG_LOCK:
-                tail = list(LOG_BUFFER)[-20:]
-            stream_ph.text("\n".join(_fmt_log(e) for e in tail))
-
-        try:
-            log(f"开始采集：{len(settings['search_queries'])} 个搜索词，"
-                f"每词上限 {settings['max_questions_per_query']} 条", "info")
-            log(f"节流配置：检索间隔 {settings['request_interval']}s", "debug")
-            _refresh_stream()
-
-            qs = _collect_in_subprocess(
-                {
-                    "queries": settings["search_queries"],
-                    "max_per_query": settings["max_questions_per_query"],
-                    "interval": settings["request_interval"],
-                    "headless": True,
-                    "browser_dir": settings.get("playwright_browser_path", "playwright-browsers"),
-                    "profile_dir": "data/browser_profile",
-                    "sources": settings.get("sources", ["zhidao"]),
-                },
-                on_progress=_refresh_stream,
-            )
-            log(f"候选问题 {len(qs)} 条（已去重）", "info")
-
-            if qs:
-                # 分类
-                resource_qs = []
-                kw_counter = {}
-                ad_counter = {}
-                for q in qs:
-                    if classifier.is_ad_share(q.title):
-                        src_name = SOURCES.get(q.source, {}).get("name", q.source)
-                        ad_counter[src_name] = ad_counter.get(src_name, 0) + 1
-                    q.is_resource = classifier.is_resource_request(q.title, q.snippet)
-                    q.matched_keywords = classifier.matched_keywords(q.title, q.snippet)
-                    if q.is_resource:
-                        resource_qs.append(q)
-                        for kw in q.matched_keywords:
-                            kw_counter[kw] = kw_counter.get(kw, 0) + 1
-
-                if resource_qs:
-                    record_requests(resource_qs)
-                st.session_state["questions"] = list(qs)
-                st.session_state["resource_qs"] = resource_qs
-
-                log(f"分类完成：资源需求 {len(resource_qs)} 条 / 其他 "
-                    f"{len(qs) - len(resource_qs)} 条", "success")
-                if ad_counter:
-                    log("过滤广告分享贴 "
-                        + "、".join(f"{k} {v} 条" for k, v in ad_counter.items()), "info")
-                if kw_counter:
-                    top = sorted(kw_counter.items(), key=lambda x: -x[1])[:8]
-                    log("命中关键词 TOP: " + ", ".join(f"{k}×{v}" for k, v in top), "debug")
-                if not resource_qs:
-                    log("本轮没有识别到求资源的问题，可放宽分类关键词", "warn")
-            else:
-                st.session_state["questions"] = []
-                st.session_state["resource_qs"] = []
-                log("未搜索到任何问题：请换更通用的关键词，或稍后重试", "warn")
-
-            log(f"采集结束，总耗时 {time.time() - t_start:.1f}s", "success")
-        except Exception as e:
-            log(f"采集失败：{type(e).__name__}: {e}", "error")
-            import traceback
-            log(traceback.format_exc().strip().splitlines()[-1], "debug")
-        finally:
-            st.session_state["is_collecting"] = False
-            _refresh_stream()
-
-    with col2:
-        status_ph.write(
-            f"已采集 **{len(st.session_state['questions'])}** 条，"
-            f"其中资源需求 **{len(st.session_state['resource_qs'])}** 条"
-        )
+    render_collection_controls(settings)
 
     # 表格展示（按来源分 Tab）
     if st.session_state["questions"]:

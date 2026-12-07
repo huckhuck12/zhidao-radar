@@ -151,6 +151,7 @@ class Crawler:
         self._log = log_cb or (lambda msg, level="info": None)
         self._pw = None
         self._context = None
+        self.blocked = False
 
     async def __aenter__(self):
         self._pw = await async_playwright().start()
@@ -171,19 +172,7 @@ class Crawler:
         await self._context.add_init_script(
             "Object.defineProperty(navigator, 'webdriver', {get: () => undefined});"
         )
-        await self._prewarm()
         return self
-
-    async def _prewarm(self):
-        """先访问百度首页建立正常会话，降低直接搜索被风控的概率"""
-        try:
-            page = await self._context.new_page()
-            await page.goto("https://www.baidu.com/", wait_until="domcontentloaded")
-            await page.wait_for_timeout(1200)
-            await page.close()
-            self._log("已访问百度首页预热会话", "debug")
-        except Exception as e:
-            self._log(f"预热失败（继续执行）：{type(e).__name__}", "debug")
 
     async def __aexit__(self, *exc):
         try:
@@ -220,33 +209,6 @@ class Crawler:
         except Exception:
             return False
 
-    async def _search_one(
-        self, query: str, max_per_query: int, source: str = "zhidao", retries: int = 2
-    ) -> tuple[str, List[Question]]:
-        """搜索单个关键词；被风控时退避重试。返回 (status, questions)"""
-        status = "error"
-        for attempt in range(1, retries + 1):
-            try:
-                status, res = await self._search_once(query, max_per_query, source)
-            except Exception as e:
-                self._log(f"  搜索异常：{type(e).__name__}: {e}", "error")
-                status, res = "error", []
-
-            if status in ("ok", "empty"):
-                return status, res
-            if status == "blocked" and attempt < retries:
-                wait = 15 * attempt
-                self._log(
-                    f"  触发百度安全验证，{wait}s 后重试（{attempt}/{retries}）", "warn"
-                )
-                await asyncio.sleep(wait)
-                await self._prewarm()
-                continue
-            if status == "blocked":
-                self._log("  多次触发安全验证，本词转入补搜轮", "warn")
-            return status, []
-        return status, []
-
     async def _search_once(self, query: str, max_per_query: int, source: str = "zhidao"):
         """单次搜索指定来源，返回 (status, questions)；status ∈ ok/empty/blocked/error"""
         cfg = SOURCES[source]
@@ -260,7 +222,7 @@ class Crawler:
                 return "error", []
             await page.wait_for_timeout(600)
 
-            if await self._is_blocked(page):
+            if resp.status in (403, 429) or await self._is_blocked(page):
                 return "blocked", []
 
             try:
@@ -343,7 +305,7 @@ class Crawler:
                 self._log(f"{tag}[{i}/{len(pending)}] 搜索「{q}」@{site_name}", "info")
                 t0 = time.time()
                 try:
-                    status, res = await self._search_one(q, max_per_query, src)
+                    status, res = await self._search_once(q, max_per_query, src)
                 except Exception as e:
                     self._log(f"  搜索异常：{type(e).__name__}: {e}", "error")
                     status, res = "error", []
@@ -355,14 +317,16 @@ class Crawler:
                     f"（耗时 {time.time() - t0:.1f}s）",
                     "info" if res else "warn",
                 )
+                if status == "blocked":
+                    self.blocked = True
+                    self._log("百度要求安全验证或拒绝请求，本轮已停止采集。", "warn")
+                    break
                 if not res:
                     retry.append((q, src))
                 await asyncio.sleep(interval + random.uniform(0, 1.5))
-                if status == "blocked":
-                    # 被风控后立刻搜下一个词会连环触发，先冷却一下
-                    self._log("  本词被风控，全局冷却 25s 再继续", "warn")
-                    await asyncio.sleep(25)
-                    await self._prewarm()
+            if self.blocked:
+                pending = []
+                break
             pending = retry
 
         if pending:
@@ -398,9 +362,16 @@ class Crawler:
 
         async def one(q: Question):
             async with sem:
+                if self.blocked:
+                    return
                 page = await self._context.new_page()
                 try:
-                    await page.goto(q.url, wait_until="domcontentloaded")
+                    response = await page.goto(q.url, wait_until="domcontentloaded")
+                    if (response and response.status in (403, 429)) or await self._is_blocked(page):
+                        if not self.blocked:
+                            self._log("详情页触发安全验证，已停止继续补抓。", "warn")
+                        self.blocked = True
+                        return
                     data = await page.evaluate(DETAIL_JS)
                     t = (data.get("title") or "").strip()
                     if len(t) >= 4:
@@ -433,6 +404,7 @@ async def collect_questions(
     browser_dir: str = "playwright-browsers",
     profile_dir: str = "data/browser_profile",
     sources: Optional[List[str]] = None,
+    on_blocked=None,
 ) -> List[Question]:
     """一次性采集入口：开浏览器 → 检索 → 补详情 → 关浏览器"""
     async with Crawler(
@@ -442,6 +414,8 @@ async def collect_questions(
         log_cb=log_cb,
     ) as c:
         qs = await c.search(queries, max_per_query, interval, progress_cb, sources)
-        if qs:
+        if qs and not c.blocked:
             await c.enrich(qs)
+        if c.blocked and on_blocked:
+            on_blocked()
         return qs
