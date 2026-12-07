@@ -1,0 +1,149 @@
+"""Bind an operator-approved Quark session and save selected public shares."""
+
+import json
+import os
+import re
+import sqlite3
+import tempfile
+import time
+from contextlib import closing
+from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
+
+from playwright.sync_api import sync_playwright
+
+STATE = Path("data/quark_session.json")
+TRANSFERS = Path("data/quark_transfers.sqlite3")
+ACCOUNT_URL = "https://pan.quark.cn/account/info"
+API = "https://drive-pc.quark.cn/1/clouddrive/"
+
+
+class QuarkError(RuntimeError):
+    pass
+
+
+class QuarkRejected(QuarkError):
+    pass
+
+
+def read_session():
+    try:
+        session = json.loads(STATE.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return session if isinstance(session, dict) else {}
+
+
+def save_session(account, identity, storage):
+    STATE.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(mode="w", dir=STATE.parent, delete=False, encoding="utf-8") as file:
+        path = Path(file.name)
+        try:
+            json.dump({"account": account, "identity": identity, "storage": storage}, file)
+            file.close()
+            os.replace(path, STATE)
+        finally:
+            path.unlink(missing_ok=True)
+
+
+def identity_from_response(payload):
+    data = payload.get("data") or {}
+    if not data.get("nickname"):
+        raise QuarkError("夸克会话无效，请扫码登录。")
+    return {"nickname": data["nickname"], "uid": str(data.get("uid") or data.get("user_id") or "")}
+
+
+def _call(request, method, action, *, params=None, data=None):
+    response = request.fetch(API + action, method=method,
+                             params={"pr": "ucpro", "fr": "pc", **(params or {})},
+                             data=data, timeout=12000, max_redirects=0)
+    if not response.ok:
+        raise QuarkError(f"夸克请求失败（HTTP {response.status}）。")
+    payload = response.json()
+    if payload.get("code") != 0:
+        raise QuarkRejected(f"夸克拒绝了操作（代码 {payload.get('code', '未知')}）。请核对会话、链接和提取码。")
+    return payload
+
+
+def save_candidate(url, password, account):
+    parsed = urlsplit(url)
+    match = re.fullmatch(r"/s/([A-Za-z0-9_-]+)/?", parsed.path)
+    if parsed.scheme != "https" or parsed.netloc != "pan.quark.cn" or not match:
+        raise QuarkError("一键转存支持夸克分享链接。")
+    share_id = match.group(1)
+    password = password or parse_qs(parsed.query).get("pwd", [""])[0]
+    session = read_session()
+    if session.get("account") != account or not session.get("storage"):
+        raise QuarkError("请先绑定指定的夸克网盘账号。")
+    with sync_playwright() as pw:
+        request = pw.request.new_context(storage_state=session["storage"], extra_http_headers={
+            "Origin": "https://pan.quark.cn", "Referer": "https://pan.quark.cn/",
+        })
+        try:
+            account_response = request.get(ACCOUNT_URL, params={"fr": "pc", "platform": "pc"},
+                                           timeout=12000, max_redirects=0)
+            identity = identity_from_response(account_response.json() if account_response.ok else {})
+            if identity != session["identity"]:
+                raise QuarkError("当前夸克登录身份有变化，请重新绑定。")
+            return _save_to_root(request, share_id, password, identity)
+        finally:
+            request.dispose()
+
+
+def _save_to_root(request, share_id, password, identity):
+    key = (identity["uid"] or identity["nickname"], share_id)
+    with closing(sqlite3.connect(TRANSFERS)) as db:
+        db.execute("CREATE TABLE IF NOT EXISTS transfers (account TEXT, share TEXT, task TEXT, fids TEXT, "
+                   "PRIMARY KEY(account, share))")
+        previous = db.execute("SELECT task, fids FROM transfers WHERE account=? AND share=?", key).fetchone()
+        if previous and previous[1]:
+            return json.loads(previous[1])
+        task = previous[0] if previous else ""
+        if previous and not task:
+            raise QuarkError("上一笔请求的结果未知，请到夸克根目录核对。")
+        if not task:
+            token = _call(request, "POST", "share/sharepage/token",
+                          data={"pwd_id": share_id, "passcode": password})["data"]["stoken"]
+            files = []
+            for page in range(1, 3):
+                detail = _call(request, "GET", "share/sharepage/detail", params={
+                    "pwd_id": share_id, "stoken": token, "pdir_fid": "0", "_page": page,
+                    "_size": 50, "_fetch_total": 1, "ver": "2",
+                })
+                files.extend(detail["data"]["list"])
+                total = detail.get("metadata", {}).get("_total")
+                if total is not None and int(total) > 100:
+                    raise QuarkError("该分享根目录超过 100 项，请在夸克页面选择要保存的内容。")
+                if len(detail["data"]["list"]) < 50 or (total is not None and len(files) >= int(total)):
+                    break
+            else:
+                raise QuarkError("无法确认分享文件是否已全部列出，请在夸克页面选择。")
+            if not files:
+                raise QuarkError("分享没有可转存的文件。")
+            ids = [item["fid"] for item in files]
+            tokens = [item["share_fid_token"] for item in files]
+            with db:
+                reserved = db.execute("INSERT OR IGNORE INTO transfers VALUES (?, ?, '', '')", key).rowcount
+                if not reserved:
+                    raise QuarkError("该分享已有转存请求，请稍后刷新。")
+            try:
+                saved = _call(request, "POST", "share/sharepage/save", data={
+                    "fid_list": ids, "fid_token_list": tokens, "to_pdir_fid": "0", "pwd_id": share_id,
+                    "stoken": token, "pdir_fid": "0", "scene": "link",
+                })
+            except QuarkRejected:
+                with db:
+                    db.execute("DELETE FROM transfers WHERE account=? AND share=?", key)
+                raise
+            task = saved["data"]["task_id"]
+            with db:
+                db.execute("UPDATE transfers SET task=? WHERE account=? AND share=?", (task, *key))
+        for attempt in range(8):
+            result = _call(request, "GET", "task", params={"task_id": task, "retry_index": attempt})["data"]
+            fids = result.get("save_as", {}).get("save_as_top_fids")
+            if result.get("status") == 2 and fids:
+                with db:
+                    db.execute("UPDATE transfers SET fids=? WHERE account=? AND share=?", (json.dumps(fids), *key))
+                return fids
+            time.sleep(1)
+        raise QuarkError("转存暂未确认。再次点击会查询同一任务。")

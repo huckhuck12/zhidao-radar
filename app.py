@@ -30,7 +30,7 @@ from crawler import Question, SOURCES
 from answerer import Answerer, AnswerLog
 from resource_workflow import render_workflow, share_from_account
 from work_queue import answer_status, drive_accounts, record_requests
-from collection_job import CollectionJob
+from collection_job import CollectionJob, browser_jobs
 
 # ---------------------------------------------------------------------------
 # 全局状态初始化
@@ -243,7 +243,7 @@ def render_logs(key: str, height: int = 320):
     """渲染日志面板：级别过滤 + 下载（每 2 秒自动刷新，采集/答题时可实时看进度）"""
     with _LOG_LOCK:
         logs = list(LOG_BUFFER)
-    job = _collection_state()["job"] if key == "tab1_logs" else None
+    job = browser_jobs.collection if key == "tab1_logs" else None
     if job:
         logs.extend(job.messages.copy())
     if not logs:
@@ -300,19 +300,13 @@ def render_logs(key: str, height: int = 320):
 # Tab 1 —— 问题检索
 # ---------------------------------------------------------------------------
 
-@st.cache_resource
-def _collection_state():
-    return {"lock": threading.Lock(), "job": None}
-
-
 @st.fragment(run_every=1.0)
 def render_collection_controls(settings):
-    state = _collection_state()
-    with state["lock"]:
-        job = state["job"]
+    with browser_jobs.lock:
+        job = browser_jobs.collection
         running = job is not None and job.thread.is_alive()
         start, stop, clear = st.columns(3)
-        if start.button("🚀 开始采集", disabled=running, type="primary"):
+        if start.button("🚀 开始采集", disabled=browser_jobs.busy(), type="primary"):
             job = CollectionJob({
                 "queries": settings["search_queries"],
                 "max_per_query": settings["max_questions_per_query"],
@@ -323,7 +317,7 @@ def render_collection_controls(settings):
                 "profile_dir": "data/browser_profile",
                 "sources": settings.get("sources", ["zhidao"]),
             })
-            state["job"] = job
+            browser_jobs.collection = job
             job.thread.start()
             st.rerun(scope="app")
         stopping = job is not None and job.stop_requested.is_set()

@@ -25,7 +25,8 @@ class BrowserHandoff:
         self.log = log
         self.timeout = timeout
 
-    async def wait(self, ready):
+    async def wait(self, ready, *, notice="采集已暂停，请在手机上接管浏览器并完成验证。",
+                   success="原页面已恢复，继续采集。", retry="当前窗口尚未恢复原页面。请完成验证后再点继续。"):
         """Wait for an operator to continue once the original page is ready."""
         try:
             with ExitStack() as stack:
@@ -51,7 +52,7 @@ class BrowserHandoff:
 
                 self.resume_file.unlink(missing_ok=True)
                 self.pause_file.touch()
-                self.log("采集已暂停，请在手机上接管浏览器并完成验证。", "warn")
+                self.log(notice, "warn")
                 async with asyncio.timeout(self.timeout):
                     while True:
                         await asyncio.sleep(0.25)
@@ -59,9 +60,9 @@ class BrowserHandoff:
                             continue
                         self.resume_file.unlink(missing_ok=True)
                         if await ready():
-                            self.log("原页面已恢复，继续采集。", "info")
+                            self.log(success, "info")
                             return True
-                        self.log("当前窗口尚未恢复原页面。请完成验证后再点继续。", "warn")
+                        self.log(retry, "warn")
         except TimeoutError:
             self.log("等待人工验证超时。", "warn")
             return False

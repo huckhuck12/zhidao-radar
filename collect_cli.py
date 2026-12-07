@@ -18,8 +18,57 @@ import sys
 from contextlib import suppress
 from pathlib import Path
 
+from playwright.async_api import async_playwright
+
 from crawler import collect_questions
 from browser_handoff import BrowserHandoff
+from quark_transfer import ACCOUNT_URL, QuarkError, identity_from_response, save_session
+
+
+async def run_quark(payload, stop_path):
+    def log(message, level):
+        print(f"{level}\t{message}", flush=True)
+
+    handoff = BrowserHandoff(stop_path.parent, log, timeout=600)
+    account = payload["quark_account"]
+    async with async_playwright() as pw:
+        browser = await pw.chromium.launch(headless=False, args=["--window-size=1024,768", "--window-position=0,0"])
+        context = await browser.new_context(no_viewport=True)
+        page = await context.new_page()
+        navigation = asyncio.create_task(page.goto("https://pan.quark.cn/", wait_until="domcontentloaded"))
+
+        async def confirm_login():
+            try:
+                response = await context.request.get(ACCOUNT_URL, params={"fr": "pc", "platform": "pc"},
+                                                     timeout=6000, max_redirects=0)
+                identity = identity_from_response(await response.json() if response.ok else {})
+            except (QuarkError, ValueError):
+                log("夸克还未确认登录，请在官方页面完成后再绑定。", "warn")
+                return False
+            state = await context.storage_state()
+            state = {"cookies": [cookie for cookie in state["cookies"]
+                                 if cookie["domain"].lstrip(".").endswith((".quark.cn",))
+                                 or cookie["domain"].lstrip(".") == "quark.cn"],
+                     "origins": []}
+            save_session(account, identity, state)
+            return True
+
+        task = asyncio.create_task(handoff.wait(
+            confirm_login, notice="请在夸克官方页面扫码，再回面板绑定登录。",
+            success="已绑定夸克登录会话。", retry="夸克登录尚未确认。",
+        ))
+        try:
+            while not task.done() and not stop_path.exists() and browser.is_connected():
+                await asyncio.wait({task}, timeout=0.2)
+            if task.done() and await task:
+                return {"status": "linked"}
+            return {"status": "closed"}
+        finally:
+            for pending in (task, navigation):
+                if not pending.done():
+                    pending.cancel()
+            await asyncio.gather(task, navigation, return_exceptions=True)
+            await browser.close()
 
 
 async def run_collection(payload, stop_path):
@@ -65,7 +114,8 @@ async def run_collection(payload, stop_path):
 def main():
     payload = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
     stop_path = Path(sys.argv[3]) if len(sys.argv) > 3 else None
-    outcome = asyncio.run(run_collection(payload, stop_path))
+    outcome = asyncio.run(run_quark(payload, stop_path) if "quark_account" in payload
+                          else run_collection(payload, stop_path))
     Path(sys.argv[2]).write_text(
         json.dumps(outcome if stop_path else outcome["rows"], ensure_ascii=False, indent=2),
         encoding="utf-8",

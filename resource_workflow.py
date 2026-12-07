@@ -6,8 +6,12 @@ from urllib.parse import parse_qs, urlencode, urlsplit
 
 import httpx
 import streamlit as st
+from streamlit.components.v1 import iframe
 
 import work_queue
+from collection_job import CollectionJob, browser_jobs
+from quark_transfer import QuarkError, read_session, save_candidate
+from playwright.sync_api import Error as PlaywrightError
 from resources import Resource, ResourceDB
 
 PROVIDERS = {
@@ -182,6 +186,22 @@ def _choose_resource(task, provider, resources, account):
     if not account:
         st.info(f"请先在上方指定{label}账号。")
         return
+    if provider == "quark" and _share_provider(task["candidate"]) == "quark":
+        session = read_session()
+        linked = session.get("account") == account and bool(session.get("identity"))
+        with st.form(f"quark-save:{url}"):
+            if linked:
+                st.text(f"转存位置：{account}（夸克昵称 {session['identity']['nickname']}）的根目录")
+            else:
+                st.caption("请先在上方的「指定网盘账号」里绑定夸克登录。")
+            if st.form_submit_button("一键保存到夸克", disabled=not linked):
+                try:
+                    count = len(save_candidate(task["candidate"], task["candidate_password"], account))
+                    st.success(f"夸克已确认保存 {count} 项。可以从该账号创建分享。")
+                except QuarkError as exc:
+                    st.error(str(exc))
+                except (PlaywrightError, OSError, ValueError, KeyError, TypeError):
+                    st.error("未能确认转存结果，请稍后核对夸克根目录或重新绑定登录。")
     st.caption(f"在{label}登录「{account}」，先转存或上传，再从该账号创建分享。")
     with st.form(f"saved-resource:{url}:{provider}"):
         share_url = st.text_input(f"我的{label}分享链接")
@@ -208,6 +228,41 @@ def _choose_resource(task, provider, resources, account):
             st.rerun()
 
 
+@st.fragment(run_every=1.0)
+def _render_quark_login(account):
+    session = read_session()
+    if session.get("account") == account:
+        st.text(f"已绑定夸克昵称：{session['identity']['nickname']}")
+    with browser_jobs.lock:
+        job = browser_jobs.quark
+        active = job is not None and job.thread.is_alive()
+        if st.button("打开夸克扫码登录", disabled=browser_jobs.busy()):
+            if job and job.error:
+                browser_jobs.quark = None
+            job = CollectionJob({"quark_account": account})
+            browser_jobs.quark = job
+            job.thread.start()
+            st.rerun()
+    if active:
+        if job.awaiting_verification and not job.stop_requested.is_set():
+            viewer = "/browser-verification/vnc.html?autoconnect=true&resize=scale&path=browser-verification%2Fwebsockify"
+            iframe(viewer, height=520)
+            st.markdown(f"[在新标签页打开夸克登录窗口]({viewer})")
+            st.caption("在夸克官方页面登录指定账号，再点下方按钮保存会话。")
+            bind = st.button("确认并绑定当前夸克登录")
+            if bind:
+                job.resume_requested.set()
+        if st.button("关闭夸克登录窗口", disabled=job.stop_requested.is_set()):
+            job.stop_requested.set()
+        if job.messages:
+            st.text(job.messages[-1]["msg"])
+    elif job and job.outcome and job.outcome.get("status") == "linked" and st.session_state.get("quark_seen") is not job:
+        st.session_state["quark_seen"] = job
+        st.rerun(scope="app")
+    elif job and job.error:
+        st.warning("无法打开夸克登录窗口，请重试。")
+
+
 def render_workflow():
     st.header("资源处理")
     accounts = work_queue.drive_accounts()
@@ -222,6 +277,8 @@ def render_workflow():
                 for provider, account in account_fields.items():
                     work_queue.set_drive_account(provider, account.strip())
                 st.rerun()
+        if accounts.get("quark") and os.environ.get("BROWSER_HANDOFF") == "1":
+            _render_quark_login(accounts["quark"])
     tasks = {row["url"]: row for row in work_queue.list_requests()}
     if not tasks:
         st.info("先在「问题检索」里采集求资源的问题。")

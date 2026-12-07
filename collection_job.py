@@ -21,6 +21,7 @@ class CollectionJob:
         self.stop_requested = threading.Event()
         self.resume_requested = threading.Event()
         self.awaiting_verification = False
+        self.interactive = "quark_account" in payload
         self.thread = threading.Thread(target=self._run, args=(payload,), daemon=True)
 
     def _read_logs(self, reader):
@@ -42,7 +43,7 @@ class CollectionJob:
                 request.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
                 command = [sys.executable, str(Path(__file__).with_name("collect_cli.py")),
                            str(request), str(result), str(stop_file)]
-                if payload.get("browser_handoff"):
+                if payload.get("browser_handoff") or self.interactive:
                     command = ["xvfb-run", "-a", "-s", "-screen 0 1024x768x24 -nolisten tcp", *command]
                 with output.open("w", encoding="utf-8") as writer, output.open(encoding="utf-8", errors="replace") as reader:
                     with subprocess.Popen(
@@ -85,3 +86,18 @@ class CollectionJob:
             self.error = str(exc)
         finally:
             self.awaiting_verification = False
+
+
+class BrowserJobs:
+    """The collector and the Quark workspace share one remote display endpoint."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.collection = None
+        self.quark = None
+
+    def busy(self):
+        return any(job and job.thread.is_alive() for job in (self.collection, self.quark))
+
+
+browser_jobs = BrowserJobs()

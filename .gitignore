@@ -22,6 +22,8 @@ data/answered.json
 data/login_state.json
 data/pan_cookies.json
 data/work_queue.sqlite3*
+data/quark_session.json
+data/quark_transfers.sqlite3*
 data/.collect_payload.json
 data/.collect_result.json
 deploy/data/
