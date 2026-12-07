@@ -10,7 +10,7 @@ from streamlit.components.v1 import iframe
 
 import work_queue
 from collection_job import CollectionJob, browser_jobs
-from quark_transfer import QuarkError, read_session, save_candidate
+from quark_transfer import QuarkError, create_candidate_share, read_session, save_candidate
 from playwright.sync_api import Error as PlaywrightError
 from resources import Resource, ResourceDB
 
@@ -197,11 +197,22 @@ def _choose_resource(task, provider, resources, account):
             if st.form_submit_button("一键保存到夸克", disabled=not linked):
                 try:
                     count = len(save_candidate(task["candidate"], task["candidate_password"], account))
-                    st.success(f"夸克已确认保存 {count} 项。可以从该账号创建分享。")
+                    st.success(f"夸克已确认保存 {count} 项。")
                 except QuarkError as exc:
                     st.error(str(exc))
                 except (PlaywrightError, OSError, ValueError, KeyError, TypeError):
                     st.error("未能确认转存结果，请稍后核对夸克根目录或重新绑定登录。")
+            if st.form_submit_button("一键生成分享链接", disabled=not linked):
+                try:
+                    title = task["title"].strip() or "夸克网盘资源"
+                    link, code = create_candidate_share(task["candidate"], title, account)
+                    resources.save_share(Resource(title, [title], link, code, "", account=account))
+                    work_queue.attach_resource(url, provider, link)
+                    st.rerun()
+                except QuarkError as exc:
+                    st.error(str(exc))
+                except (PlaywrightError, OSError, ValueError, KeyError, TypeError):
+                    st.error("未能读取新分享，请稍后重试或在夸克的「我的分享」核对。")
     st.caption(f"在{label}登录「{account}」，先转存或上传，再从该账号创建分享。")
     with st.form(f"saved-resource:{url}:{provider}"):
         share_url = st.text_input(f"我的{label}分享链接")

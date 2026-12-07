@@ -6,7 +6,7 @@ import re
 import sqlite3
 import tempfile
 import time
-from contextlib import closing
+from contextlib import closing, contextmanager
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
@@ -65,13 +65,16 @@ def _call(request, method, action, *, params=None, data=None):
     return payload
 
 
-def save_candidate(url, password, account):
+def _share_id(url):
     parsed = urlsplit(url)
     match = re.fullmatch(r"/s/([A-Za-z0-9_-]+)/?", parsed.path)
     if parsed.scheme != "https" or parsed.netloc != "pan.quark.cn" or not match:
-        raise QuarkError("一键转存支持夸克分享链接。")
-    share_id = match.group(1)
-    password = password or parse_qs(parsed.query).get("pwd", [""])[0]
+        raise QuarkError("请输入有效的夸克网盘分享链接。")
+    return match.group(1)
+
+
+@contextmanager
+def _account_request(account):
     session = read_session()
     if session.get("account") != account or not session.get("storage"):
         raise QuarkError("请先绑定指定的夸克网盘账号。")
@@ -85,9 +88,79 @@ def save_candidate(url, password, account):
             identity = identity_from_response(account_response.json() if account_response.ok else {})
             if identity != session["identity"]:
                 raise QuarkError("当前夸克登录身份有变化，请重新绑定。")
-            return _save_to_root(request, share_id, password, identity)
+            yield request, identity
         finally:
             request.dispose()
+
+
+def save_candidate(url, password, account):
+    share_id = _share_id(url)
+    password = password or parse_qs(urlsplit(url).query).get("pwd", [""])[0]
+    with _account_request(account) as (request, identity):
+        return _save_to_root(request, share_id, password, identity)
+
+
+def create_candidate_share(url, title, account):
+    share_id = _share_id(url)
+    with _account_request(account) as (request, identity):
+        return _create_saved_share(request, share_id, title, identity)
+
+
+def _create_saved_share(request, source_id, title, identity):
+    key = (identity["uid"] or identity["nickname"], source_id)
+    if not TRANSFERS.exists():
+        raise QuarkError("请先一键保存到夸克。")
+    with closing(sqlite3.connect(TRANSFERS)) as db:
+        saved = db.execute("SELECT fids FROM transfers WHERE account=? AND share=?", key).fetchone()
+        if not saved or not saved[0]:
+            raise QuarkError("请先确认夸克转存成功。")
+        db.execute("""CREATE TABLE IF NOT EXISTS created_shares (
+                   account TEXT, source TEXT, task TEXT, share_id TEXT,
+                   PRIMARY KEY(account, source))""")
+        previous = db.execute(
+            "SELECT task, share_id FROM created_shares WHERE account=? AND source=?", key
+        ).fetchone()
+        task, share_id = previous or ("", "")
+        if previous and not task and not share_id:
+            raise QuarkError("上一次创建分享的结果未知，请在夸克的「我的分享」核对。")
+        if not task and not share_id:
+            with db:
+                reserved = db.execute("INSERT OR IGNORE INTO created_shares VALUES (?, ?, '', '')", key).rowcount
+                if not reserved:
+                    raise QuarkError("该资源已在创建分享，请稍后重试。")
+            try:
+                result = _call(request, "POST", "share", data={
+                    "fid_list": json.loads(saved[0]), "title": title[:100],
+                    "url_type": 1, "expired_type": 1,
+                })["data"]
+            except QuarkRejected:
+                with db:
+                    db.execute("DELETE FROM created_shares WHERE account=? AND source=?", key)
+                raise
+            task = result.get("task_id") or ""
+            share_id = result.get("share_id") or ""
+            with db:
+                db.execute("UPDATE created_shares SET task=?, share_id=? WHERE account=? AND source=?",
+                           (task, share_id, *key))
+        for attempt in range(8):
+            if share_id or not task:
+                break
+            result = _call(request, "GET", "task", params={"task_id": task, "retry_index": attempt})["data"]
+            if result.get("status") == 2 and result.get("share_id"):
+                share_id = result["share_id"]
+                with db:
+                    db.execute("UPDATE created_shares SET share_id=? WHERE account=? AND source=?",
+                               (share_id, *key))
+                break
+            time.sleep(1)
+        if not share_id:
+            raise QuarkError("夸克暂未确认新分享。再次点击会查询已有任务。")
+        share = _call(request, "POST", "share/password", data={"share_id": share_id})["data"]
+        url = share.get("share_url") or ""
+        if _share_id(url) == source_id:
+            raise QuarkError("夸克返回的链接与原分享相同。")
+        code = share.get("passcode") or parse_qs(urlsplit(url).query).get("pwd", [""])[0]
+        return url, code
 
 
 def _save_to_root(request, share_id, password, identity):
