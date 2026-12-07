@@ -23,7 +23,7 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import List, Optional
-from urllib.parse import quote
+from urllib.parse import parse_qs, quote, urlsplit
 
 from playwright.async_api import async_playwright
 
@@ -144,6 +144,7 @@ class Crawler:
         browser_dir: str = "playwright-browsers",
         profile_dir: str = "data/browser_profile",
         log_cb=None,
+        handoff=None,
     ):
         self.headless = headless
         self.browser_dir = browser_dir
@@ -152,6 +153,7 @@ class Crawler:
         self._pw = None
         self._context = None
         self.blocked_reason = ""
+        self.handoff = handoff
 
     async def __aenter__(self):
         self._pw = await async_playwright().start()
@@ -163,15 +165,18 @@ class Crawler:
             headless=self.headless,
             executable_path=exe,
             user_agent=UA,
-            viewport={"width": 1366, "height": 900},
+            viewport=None if self.handoff else {"width": 1366, "height": 900},
+            no_viewport=bool(self.handoff),
             locale="zh-CN",
             timezone_id="Asia/Shanghai",
-            args=["--disable-blink-features=AutomationControlled"],
+            args=["--start-maximized", "--window-size=1024,768", "--window-position=0,0"] if self.handoff
+            else ["--disable-blink-features=AutomationControlled"],
         )
         self._context.set_default_timeout(25000)
-        await self._context.add_init_script(
-            "Object.defineProperty(navigator, 'webdriver', {get: () => undefined});"
-        )
+        if not self.handoff:
+            await self._context.add_init_script(
+                "Object.defineProperty(navigator, 'webdriver', {get: () => undefined});"
+            )
         return self
 
     async def __aexit__(self, *exc):
@@ -209,9 +214,10 @@ class Crawler:
         except Exception:
             return False
 
-    async def _check_restriction(self, page, response, stage: str) -> bool:
+    async def _check_restriction(self, page, response, stage: str, original_url=None) -> bool:
         status = response.status if response is not None else None
-        if await self._is_blocked(page):
+        verification = await self._is_blocked(page)
+        if verification:
             reason = "出现安全验证页"
             if status is not None:
                 reason += f"（导航响应 HTTP {status}）"
@@ -221,6 +227,23 @@ class Crawler:
             reason = "请求被限流（HTTP 429）"
         else:
             return False
+        if verification and self.handoff and original_url:
+            expected = urlsplit(original_url)
+
+            async def original_page_ready():
+                actual = urlsplit(page.url)
+                if (actual.scheme, actual.netloc, actual.path) != (expected.scheme, expected.netloc, expected.path):
+                    return False
+                if await self._is_blocked(page):
+                    return False
+                if expected.hostname != "www.baidu.com":
+                    return bool(await page.query_selector("main, #main, .question-content, .d_post_content, .ask-title"))
+                if parse_qs(actual.query).get("wd") != parse_qs(expected.query).get("wd"):
+                    return False
+                return bool(await page.query_selector(RESULT_SELECTOR) or await page.get_by_text("没有找到", exact=False).count())
+
+            if await self.handoff.wait(original_page_ready):
+                return False
         if not self.blocked_reason:
             self.blocked_reason = f"{stage} · {reason}"
             self._log(f"{self.blocked_reason}，本轮已停止采集。", "warn")
@@ -240,13 +263,13 @@ class Crawler:
             await page.wait_for_timeout(600)
 
             stage = f"百度搜索（{cfg['name']}）"
-            if await self._check_restriction(page, resp, stage):
+            if await self._check_restriction(page, resp, stage, url):
                 return "blocked", []
 
             try:
                 await page.wait_for_selector(RESULT_SELECTOR, timeout=8000)
             except Exception:
-                if await self._check_restriction(page, resp, stage):
+                if await self._check_restriction(page, resp, stage, url):
                     return "blocked", []
                 content = await page.content()
                 if "没有找到" in content or "未找到" in content:
@@ -373,7 +396,7 @@ class Crawler:
             return qs
 
         self._log(f"需要补详情 {len(targets)}/{len(qs)} 条", "info")
-        sem = asyncio.Semaphore(concurrency)
+        sem = asyncio.Semaphore(1 if self.handoff else concurrency)
         done = {"n": 0, "fail": 0}
 
         async def one(q: Question):
@@ -384,7 +407,7 @@ class Crawler:
                 try:
                     response = await page.goto(q.url, wait_until="domcontentloaded")
                     stage = f"{SOURCES[q.source]['name']}详情页"
-                    if await self._check_restriction(page, response, stage):
+                    if await self._check_restriction(page, response, stage, q.url):
                         return
                     data = await page.evaluate(DETAIL_JS)
                     t = (data.get("title") or "").strip()
@@ -419,6 +442,7 @@ async def collect_questions(
     profile_dir: str = "data/browser_profile",
     sources: Optional[List[str]] = None,
     on_blocked=None,
+    handoff=None,
 ) -> List[Question]:
     """一次性采集入口：开浏览器 → 检索 → 补详情 → 关浏览器"""
     async with Crawler(
@@ -426,6 +450,7 @@ async def collect_questions(
         browser_dir=browser_dir,
         profile_dir=profile_dir,
         log_cb=log_cb,
+        handoff=handoff,
     ) as c:
         qs = await c.search(queries, max_per_query, interval, progress_cb, sources)
         if qs and not c.blocked_reason:

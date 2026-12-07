@@ -19,6 +19,7 @@ from contextlib import suppress
 from pathlib import Path
 
 from crawler import collect_questions
+from browser_handoff import BrowserHandoff
 
 
 async def run_collection(payload, stop_path):
@@ -36,16 +37,18 @@ async def run_collection(payload, stop_path):
     if stop_path and stop_path.exists():
         return {"status": "stopped", "rows": []}
 
+    handoff = BrowserHandoff(stop_path.parent, log) if stop_path and payload.get("browser_handoff") else None
     task = asyncio.create_task(collect_questions(
         queries=payload["queries"],
         max_per_query=payload.get("max_per_query", 20),
         interval=payload.get("interval", 3.0),
         log_cb=log,
-        headless=payload.get("headless", True),
+        headless=False if handoff else payload.get("headless", True),
         browser_dir=payload.get("browser_dir", "playwright-browsers"),
         profile_dir=payload.get("profile_dir", "data/browser_profile"),
         sources=payload.get("sources"),
         on_blocked=mark_blocked,
+        handoff=handoff,
     ))
 
     while stop_path and not task.done():

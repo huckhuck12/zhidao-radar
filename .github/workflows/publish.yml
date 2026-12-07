@@ -27,6 +27,60 @@ jobs:
             --tag "$image" .
           docker run --rm "$image" python -c 'import dupan; from streamlit.testing.v1 import AppTest; app = AppTest.from_file("app.py").run(timeout=20); assert not app.exception, app.exception; assert len(app.tabs) >= 4'
           docker run --rm "$image" python -c 'from playwright.sync_api import sync_playwright; p = sync_playwright().start(); p.chromium.launch().close(); p.stop()'
+          docker run -d --init --name radar-smoke "$image"
+          trap 'docker logs radar-smoke; docker rm -f radar-smoke' EXIT
+          docker exec radar-smoke python -c 'import urllib.request; urllib.request.urlopen("http://127.0.0.1:8501/_stcore/health", timeout=4).close()' ||
+            docker exec radar-smoke python -c 'import time,urllib.request; time.sleep(5); urllib.request.urlopen("http://127.0.0.1:8501/_stcore/health", timeout=4).close()'
+          docker exec -i radar-smoke xvfb-run -a python - <<'PY'
+          import asyncio
+          import tempfile
+          from pathlib import Path
+          from urllib.request import urlopen
+          from urllib.error import HTTPError
+          from playwright.async_api import async_playwright
+          from websockets.asyncio.client import connect
+          from browser_handoff import BrowserHandoff
+
+          async def verify():
+              with urlopen("http://127.0.0.1:8501/browser-verification/vnc.html", timeout=3) as page:
+                  assert "noVNC" in page.read().decode()
+              try:
+                  urlopen("http://127.0.0.1:8501/browser-verification/websockify", timeout=3)
+              except HTTPError as error:
+                  assert error.code == 403
+              else:
+                  raise AssertionError("The remote desktop endpoint accepted a missing Origin")
+              with tempfile.TemporaryDirectory() as directory:
+                  async with async_playwright() as playwright:
+                      browser = await playwright.chromium.launch(headless=False)
+                      page = await browser.new_page()
+                      await page.set_content("<h1>Manual verification test window</h1>")
+                      handoff = BrowserHandoff(Path(directory), print, timeout=15)
+
+                      async def ready():
+                          return await page.locator("h1").inner_text() == "Manual verification test window"
+
+                      task = asyncio.create_task(handoff.wait(ready))
+                      try:
+                          for attempt in range(30):
+                              if handoff.pause_file.exists() or task.done():
+                                  break
+                              await asyncio.sleep(0.2)
+                          assert handoff.pause_file.exists()
+                          endpoint = "ws://127.0.0.1:8501/browser-verification/websockify"
+                          async with connect(endpoint, origin="https://127.0.0.1:8501", subprotocols=["binary"]) as client:
+                              assert (await asyncio.wait_for(client.recv(), 5)).startswith(b"RFB ")
+                          handoff.resume_file.touch()
+                          assert await asyncio.wait_for(task, 5)
+                          assert not handoff.pause_file.exists()
+                      finally:
+                          if not task.done():
+                              task.cancel()
+                              await asyncio.gather(task, return_exceptions=True)
+                          await browser.close()
+
+          asyncio.run(verify())
+          PY
           docker save "$image" | gzip -1 > zhidao-radar-linux-amd64.tar.gz
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:

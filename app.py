@@ -316,6 +316,7 @@ def render_collection_controls(settings):
                 "max_per_query": settings["max_questions_per_query"],
                 "interval": settings["request_interval"],
                 "headless": True,
+                "browser_handoff": os.environ.get("BROWSER_HANDOFF") == "1",
                 "browser_dir": settings.get("playwright_browser_path", "playwright-browsers"),
                 "profile_dir": "data/browser_profile",
                 "sources": settings.get("sources", ["zhidao"]),
@@ -351,7 +352,13 @@ def render_collection_controls(settings):
             st.session_state["seen_collection"] = job
             st.rerun(scope="app")
 
-        if running:
+        if running and job.awaiting_verification and not stopping:
+            st.warning("百度要求人工验证，采集已暂停。远程窗口最多保留 5 分钟。")
+            st.markdown("[在手机上接管浏览器](/browser-verification/vnc.html?autoconnect=true&resize=scale&path=browser-verification%2Fwebsockify)")
+            st.caption("在远程窗口完成验证，让原来的百度页面恢复，再回这里继续。")
+            if st.button("继续采集"):
+                job.resume_requested.set()
+        elif running:
             st.info("正在停止采集…" if stopping else "采集中，可以随时停止。")
         elif job.error:
             st.error(f"采集失败：{job.error}")

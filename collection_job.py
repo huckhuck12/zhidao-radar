@@ -19,6 +19,8 @@ class CollectionJob:
         self.outcome = None
         self.error = None
         self.stop_requested = threading.Event()
+        self.resume_requested = threading.Event()
+        self.awaiting_verification = False
         self.thread = threading.Thread(target=self._run, args=(payload,), daemon=True)
 
     def _read_logs(self, reader):
@@ -34,18 +36,28 @@ class CollectionJob:
                 request = Path(directory) / "request.json"
                 result = request.with_name("result.json")
                 stop_file = request.with_name("stop")
+                pause_file = request.with_name("verification")
+                resume_file = request.with_name("resume")
                 output = request.with_name("worker.log")
                 request.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+                command = [sys.executable, str(Path(__file__).with_name("collect_cli.py")),
+                           str(request), str(result), str(stop_file)]
+                if payload.get("browser_handoff"):
+                    command = ["xvfb-run", "-a", "-s", "-screen 0 1024x768x24 -nolisten tcp", *command]
                 with output.open("w", encoding="utf-8") as writer, output.open(encoding="utf-8", errors="replace") as reader:
                     with subprocess.Popen(
-                        [sys.executable, str(Path(__file__).with_name("collect_cli.py")),
-                         str(request), str(result), str(stop_file)],
+                        command,
                         stdout=writer, stderr=subprocess.STDOUT, start_new_session=os.name != "nt",
                         env={**os.environ, "PYTHONUNBUFFERED": "1", "PYTHONIOENCODING": "utf-8"},
                     ) as process:
                         deadline = None
                         while process.poll() is None:
                             self._read_logs(reader)
+                            self.awaiting_verification = pause_file.exists()
+                            if self.resume_requested.is_set():
+                                self.resume_requested.clear()
+                                if self.awaiting_verification:
+                                    resume_file.touch()
                             if self.stop_requested.is_set() and deadline is None:
                                 stop_file.touch()
                                 deadline = time.monotonic() + 5
@@ -71,3 +83,5 @@ class CollectionJob:
                     raise RuntimeError(f"采集进程退出（code={process.returncode}）")
         except Exception as exc:
             self.error = str(exc)
+        finally:
+            self.awaiting_verification = False

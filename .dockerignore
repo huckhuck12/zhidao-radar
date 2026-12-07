@@ -1,6 +1,7 @@
 *
 !*.py
 !requirements.txt
+!nginx.conf
 !data/
 data/*
 !data/*.example.json
