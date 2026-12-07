@@ -5,11 +5,7 @@
     streamlit run app.py --server.runOnSave true
 
 面板功能:
-    左侧 Sidebar  → 运行模式（只读 / 答题）/ Cookie / 搜索词 / 节流参数
-    Tab 1 问题检索 → 搜索 → 分类 → 展示 → 导出
-    Tab 2 资源库   → 增删改查资源
-    Tab 3 自动答题 → 匹配预览 → Dry Run → 开始答题（仅答题模式）
-    Tab 4 统计    → 答题数 / 命中分布
+    处理问题、采集、资源库、自动答题、统计与记录。
 """
 
 import json
@@ -29,7 +25,7 @@ from resources import ResourceDB, Resource
 from crawler import Question, SOURCES
 from answerer import Answerer, AnswerLog
 from resource_workflow import render_workflow, share_from_account
-from work_queue import answer_status, drive_accounts, record_requests
+from work_queue import answer_status, drive_accounts, question_key, record_requests, skipped_question_keys
 from collection_job import CollectionJob, browser_jobs
 
 # ---------------------------------------------------------------------------
@@ -83,8 +79,7 @@ def _questions_from_rows(rows):
 # ---------------------------------------------------------------------------
 
 with st.sidebar:
-    st.title("⚙️ 配置中心")
-    st.caption("所有设置会自动保存到 data/settings.json")
+    st.header("设置")
     if revision := os.getenv("APP_REVISION"):
         st.caption(f"运行版本 `{revision[:12]}`")
 
@@ -373,16 +368,19 @@ def render_collection_controls(settings):
                f"其中资源需求 {len(st.session_state['resource_qs'])} 条")
 
 
-tab1, workflow_tab, tab2, tab3, tab4 = st.tabs([
-    "🔍 问题检索", "资源处理", "📚 资源库", "🚀 自动答题", "📊 统计仪表盘"
+st.title("百度知道答题助手")
+workflow_tab, tab1, tab2, tab3, tab4 = st.tabs([
+    "处理问题", "采集", "资源库", "自动答题", "记录"
 ])
+with workflow_tab:
+    render_workflow()
 
 # ============================================================
 # Tab 1
 # ============================================================
 with tab1:
-    st.header("🔍 问题检索")
-    st.caption("用左侧配置的搜索词在百度知道上采集问题，自动识别是否为「求资源」类")
+    st.header("采集问题")
+    st.caption("在侧栏设置搜索词和来源后开始采集。识别出的资源需求会进入「处理问题」。")
 
     render_collection_controls(settings)
 
@@ -460,7 +458,7 @@ with tab1:
                         use_container_width=True,
                     )
     else:
-        st.info("还没采集到数据，点左侧按钮开始吧~")
+        st.info("本轮暂无采集结果。")
 
     # 日志
     with st.expander("📋 运行日志", expanded=False):
@@ -470,13 +468,9 @@ with tab1:
 # ============================================================
 # Tab 2 —— 资源库管理
 # ============================================================
-with workflow_tab:
-    render_workflow()
-
 with tab2:
     res_db.load()
-    st.header("📚 资源库管理")
-    st.caption("所有资源保存在 data/resources.json，答题时按问题关键词自动匹配")
+    st.header("资源库")
 
     # 表格
     rows = res_db.as_dicts()
@@ -537,20 +531,25 @@ with tab2:
 # Tab 3 —— 自动答题
 # ============================================================
 def _render_answer_tab():
-    st.header("🚀 自动答题")
+    st.header("自动答题")
     st.caption(
         "对已采集的资源需求问题，用资源库匹配生成答案，再用 Playwright 模拟浏览器提交。"
         "**当前仅支持百度知道**的自动答题；贴吧等其他平台暂未接入，需手动发帖。"
     )
 
     # 第一步：匹配
-    st.subheader("① 资源匹配预览")
+    st.subheader("资源匹配")
+    pairs = []
     if not st.session_state.get("resource_qs"):
-        st.warning("⚠️ 还没有可答的问题，先去「问题检索」Tab 跑一次采集吧")
+        st.info("请先采集资源需求问题。")
     else:
         # 答题目前只支持 zhidao，其他来源的问题只展示但不进入答题
         source_map = {"zhidao": "百度知道", "tieba": "百度贴吧"}
-        can_answer_qs = [q for q in st.session_state["resource_qs"] if q.source == "zhidao"]
+        skipped = skipped_question_keys()
+        can_answer_qs = [
+            q for q in st.session_state["resource_qs"]
+            if q.source == "zhidao" and question_key(q.url) not in skipped
+        ]
         blocked_qs = [q for q in st.session_state["resource_qs"] if q.source != "zhidao"]
         if blocked_qs:
             st.warning(
@@ -560,14 +559,11 @@ def _render_answer_tab():
             )
 
         accounts = drive_accounts()
-        pairs = []
         for q in can_answer_qs:
             matches = res_db.match(f"{q.title} {q.snippet}", top_k=len(res_db.resources))
             match = next(((res, score) for res, score in matches if share_from_account(res, accounts)), None)
             if match:
                 pairs.append((q, *match))
-        st.session_state["matched_pairs"] = pairs
-
         st.write(f"共 **{len(st.session_state['resource_qs'])}** 条资源需求问题，"
                  f"其中 **{len(pairs)}** 条匹配到资源")
 
@@ -584,11 +580,11 @@ def _render_answer_tab():
                          hide_index=True,
                          column_config={"链接": st.column_config.LinkColumn()})
 
+    st.session_state["matched_pairs"] = pairs
     st.divider()
 
     # Dry Run 预览答案
-    st.subheader("② Dry Run —— 预览答案文本")
-    pairs = st.session_state.get("matched_pairs", [])
+    st.subheader("预览答案")
     if pairs:
         preview_idx = st.selectbox(
             "选择一条看答案",
@@ -602,7 +598,7 @@ def _render_answer_tab():
     st.divider()
 
     # 开始答题
-    st.subheader("③ 开始答题")
+    st.subheader("提交回答")
     col1, col2 = st.columns([1, 3])
 
     with col1:
@@ -630,7 +626,7 @@ def _render_answer_tab():
                         else "debug",
                     ),
                 )
-                pairs_now = list(st.session_state["matched_pairs"])
+                pairs_now = pairs
                 total = len(pairs_now)
                 ok = 0
                 try:
@@ -638,6 +634,8 @@ def _render_answer_tab():
                     ans.start()
                     log(f"共 {total} 条待答，间隔 {settings['answer_interval']}s", "info")
                     for i, (q, res, score) in enumerate(pairs_now, 1):
+                        if question_key(q.url) in skipped_question_keys():
+                            continue
                         text = res.build_answer_text(q.title)
                         log(f"[{i}/{total}] qid={q.qid or '未知'} | 资源《{res.category}》"
                             f"| 匹配 {score} 分", "info")
@@ -685,18 +683,8 @@ def _render_answer_tab():
 
 with tab3:
     if mode == "read":
-        st.header("🚀 自动答题")
-        st.info("当前是 **只读分析模式**，答题功能已关闭。")
-        st.markdown("""
-**两种模式的区别**
-
-| 模式 | 需要登录 | 能做什么 |
-|---|---|---|
-| 📖 只读分析 | ❌ | 采集问题、分类、资源匹配预览、导出 CSV/JSON |
-| 🤖 答题模式 | ✅ | 以上全部 + 用 Playwright 模拟浏览器自动提交回答 |
-
-切换到左侧「🤖 答题模式」并完成登录后，这里会显示匹配预览、Dry Run 和答题按钮。
-""")
+        st.header("自动答题")
+        st.info("在侧栏切换到「答题模式」并登录百度账号，即可预览和提交回答。")
     else:
         _render_answer_tab()
 
@@ -704,7 +692,7 @@ with tab3:
 # Tab 4 —— 统计仪表盘
 # ============================================================
 with tab4:
-    st.header("📊 统计仪表盘")
+    st.header("统计与答题记录")
 
     def _load_history() -> dict:
         path = Path("data/answered.json")
@@ -737,7 +725,7 @@ with tab4:
         ).sort_values("命中次数", ascending=False)
         st.bar_chart(df_dist.set_index("类别")["命中次数"])
     else:
-        st.info("先在「问题检索」里跑一次，再来这里看分布~")
+        st.info("本轮暂无匹配记录。")
 
     st.divider()
 

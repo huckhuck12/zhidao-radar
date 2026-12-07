@@ -275,7 +275,14 @@ def _render_quark_login(account):
 
 
 def render_workflow():
-    st.header("资源处理")
+    rows = work_queue.list_requests()
+    queues = {"待回答": {}, "已跳过": {}, "已回答": {}}
+    for row in rows:
+        status = "已回答" if row["answered"] else "已跳过" if row["skipped"] else "待回答"
+        queues[status][row["url"]] = row
+    view = st.radio("问题状态", list(queues), horizontal=True, key="workflow_status",
+                    format_func=lambda status: f"{status} {len(queues[status])}")
+
     accounts = work_queue.drive_accounts()
     with st.expander("指定网盘账号"):
         with st.form("drive_accounts"):
@@ -290,22 +297,30 @@ def render_workflow():
                 st.rerun()
         if accounts.get("quark") and os.environ.get("BROWSER_HANDOFF") == "1":
             _render_quark_login(accounts["quark"])
-    tasks = {row["url"]: row for row in work_queue.list_requests()}
+    tasks = queues[view]
     if not tasks:
-        st.info("先在「问题检索」里采集求资源的问题。")
+        st.info("先在「采集」里搜集求资源的问题。" if not rows else f"暂无{view}的问题。")
         return
 
-    url = st.selectbox("采集到的问题", list(tasks), key="workflow_question", format_func=lambda key:
-                       f"{'已回答' if tasks[key]['answered'] else work_queue.answer_status(tasks[key]['answer_count'])}"
+    selection_key = f"workflow_question:{view}"
+    url = st.selectbox("采集到的问题", list(tasks), key=selection_key, format_func=lambda key:
+                       f"{work_queue.answer_status(tasks[key]['answer_count'])}"
                        f" · {tasks[key]['asked_at'] or '提问时间未知'} · {tasks[key]['title']}")
     task = tasks[url]
-    st.link_button("打开原问题", url)
-    st.caption(f"提问时间 {task['asked_at'] or '未知'}")
     if task["snippet"]:
         st.caption(task["snippet"])
 
+    links, actions = st.columns(2)
+    links.link_button("打开原问题", url, use_container_width=True)
     if task["answered"]:
-        st.success("已标记为已回答。")
+        return
+
+    skipped = view == "已跳过"
+    if actions.button("恢复为待回答" if skipped else "跳过此问题", use_container_width=True):
+        work_queue.set_question_skipped(url, not skipped)
+        del st.session_state[selection_key]
+        st.rerun()
+    if skipped:
         return
 
     resources = ResourceDB()

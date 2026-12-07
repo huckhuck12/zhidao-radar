@@ -1,10 +1,20 @@
 """Persist resource requests and their progress across browser sessions."""
 
+import re
 import sqlite3
 from contextlib import closing, contextmanager
 from pathlib import Path
 
 QUEUE_PATH = Path("data/work_queue.sqlite3")
+ZHIDAO_QUESTION = re.compile(
+    r"https?://zhidao\.baidu\.com/question/(\d+)(?:\.html|/)?(?:[?#].*)?$",
+    re.IGNORECASE,
+)
+
+
+def question_key(url):
+    match = ZHIDAO_QUESTION.fullmatch(url)
+    return f"zhidao:{match[1]}" if match else url
 
 
 @contextmanager
@@ -12,6 +22,7 @@ def _database():
     QUEUE_PATH.parent.mkdir(parents=True, exist_ok=True)
     with closing(sqlite3.connect(QUEUE_PATH)) as db, db:
         db.row_factory = sqlite3.Row
+        db.create_function("question_key", 1, question_key, deterministic=True)
         db.execute("""
             CREATE TABLE IF NOT EXISTS requests (
                 url TEXT PRIMARY KEY,
@@ -46,6 +57,9 @@ def _database():
                 account TEXT NOT NULL
             )
         """)
+        db.execute("""
+            CREATE TABLE IF NOT EXISTS skipped_questions (question_key TEXT PRIMARY KEY)
+        """)
         yield db
 
 
@@ -64,12 +78,30 @@ def record_requests(questions):
 def list_requests():
     with _database() as db:
         return db.execute("""
-            SELECT requests.*, COALESCE(candidate_codes.password, '') AS candidate_password
+            SELECT requests.*, COALESCE(candidate_codes.password, '') AS candidate_password,
+                   EXISTS (
+                       SELECT 1 FROM skipped_questions
+                       WHERE skipped_questions.question_key = question_key(requests.url)
+                   ) AS skipped
             FROM requests LEFT JOIN candidate_codes USING (url)
             ORDER BY CASE WHEN answered = 1 THEN 3 WHEN requests.answer_count = 0 THEN 0
                           WHEN requests.answer_count IS NULL THEN 1 ELSE 2 END,
                      requests.asked_at DESC, requests.rowid DESC
         """).fetchall()
+
+
+def skipped_question_keys():
+    with _database() as db:
+        return {row["question_key"] for row in db.execute("SELECT question_key FROM skipped_questions")}
+
+
+def set_question_skipped(url, skipped):
+    key = question_key(url)
+    with _database() as db:
+        if skipped:
+            db.execute("INSERT OR IGNORE INTO skipped_questions VALUES (?)", (key,))
+        else:
+            db.execute("DELETE FROM skipped_questions WHERE question_key = ?", (key,))
 
 
 def answer_status(answer_count):
@@ -116,4 +148,7 @@ def record_answer(url, share_url):
     with _database() as db:
         return db.execute("""
             UPDATE requests SET answered = 1 WHERE url = ? AND share_url = ? AND answered = 0
+            AND NOT EXISTS (
+                SELECT 1 FROM skipped_questions WHERE question_key = question_key(requests.url)
+            )
         """, (url, share_url)).rowcount == 1
