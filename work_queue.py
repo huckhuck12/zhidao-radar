@@ -24,6 +24,12 @@ def _database():
                 answered INTEGER NOT NULL DEFAULT 0
             )
         """)
+        db.execute("""
+            CREATE TABLE IF NOT EXISTS candidate_codes (
+                url TEXT PRIMARY KEY REFERENCES requests(url),
+                password TEXT NOT NULL
+            )
+        """)
         yield db
 
 
@@ -37,15 +43,25 @@ def record_requests(questions):
 
 def list_requests():
     with _database() as db:
-        return db.execute("SELECT * FROM requests ORDER BY answered, rowid DESC").fetchall()
+        return db.execute("""
+            SELECT requests.*, COALESCE(candidate_codes.password, '') AS candidate_password
+            FROM requests LEFT JOIN candidate_codes USING (url)
+            ORDER BY answered, requests.rowid DESC
+        """).fetchall()
 
 
-def record_candidate(url, provider, candidate):
+def record_candidate(url, provider, candidate, password=""):
     with _database() as db:
-        db.execute("""
+        updated = db.execute("""
             UPDATE requests SET provider = ?, candidate = ?
             WHERE url = ? AND share_url = '' AND answered = 0
-        """, (provider, candidate, url))
+        """, (provider, candidate, url)).rowcount
+        if updated:
+            db.execute("""
+                INSERT INTO candidate_codes (url, password) VALUES (?, ?)
+                ON CONFLICT(url) DO UPDATE SET password = excluded.password
+            """, (url, password))
+        return bool(updated)
 
 
 def attach_resource(url, provider, share_url):

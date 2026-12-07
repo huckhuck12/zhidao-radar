@@ -1,8 +1,10 @@
 """Streamlit workflow for matching, saving and sharing one resource request."""
 
+import os
 import re
 from urllib.parse import parse_qs, urlencode, urlsplit
 
+import httpx
 import streamlit as st
 
 import work_queue
@@ -12,6 +14,7 @@ PROVIDERS = {
     "quark": ("夸克网盘", "pan.quark.cn"),
     "baidu": ("百度网盘", "pan.baidu.com"),
 }
+PANSOU_API = "https://so.252035.xyz/api/search"
 
 
 def _parse_https(url):
@@ -29,9 +32,94 @@ def _share_provider(url):
     if not parsed:
         return None
     for provider, (_, host) in PROVIDERS.items():
-        if parsed.netloc.lower() == host and re.fullmatch(r"/s/[\w-]+/?", parsed.path, re.ASCII):
+        if parsed.netloc.lower() != host:
+            continue
+        if re.fullmatch(r"/s/[\w-]+/?", parsed.path, re.ASCII):
             return provider
+        if provider == "baidu" and parsed.path == "/share/init":
+            share_id = parse_qs(parsed.query).get("surl", [""])[0]
+            if re.fullmatch(r"[\w-]+", share_id, re.ASCII):
+                return provider
     return None
+
+
+def _search_pansou(keyword, provider):
+    response = httpx.get(os.getenv("PANSOU_SEARCH_URL") or PANSOU_API,
+                         params={"kw": keyword, "cloud_types": provider, "res": "merge"},
+                         headers={"Accept": "application/json"},
+                         timeout=httpx.Timeout(35.0, connect=6.0))
+    response.raise_for_status()
+    payload = response.json()
+    if not isinstance(payload, dict) or payload.get("code") != 0:
+        raise ValueError("PanSou search failed")
+    data = payload.get("data")
+    groups = data.get("merged_by_type") if isinstance(data, dict) else None
+    if groups is None and isinstance(data, dict) and data.get("total") == 0:
+        return []
+    if not isinstance(groups, dict):
+        raise ValueError("Invalid PanSou results")
+    entries = groups.get(provider, [])
+    if not isinstance(entries, list):
+        raise ValueError("Invalid PanSou provider results")
+
+    results = []
+    seen = set()
+    for entry in entries:
+        if not isinstance(entry, dict) or not isinstance(entry.get("url"), str):
+            continue
+        url = entry["url"].strip()
+        if _share_provider(url) != provider:
+            continue
+        parsed = urlsplit(url)
+        query = parse_qs(parsed.query)
+        identity = (parsed.path.rstrip("/"), query.get("surl", [""])[0])
+        if identity in seen:
+            continue
+        seen.add(identity)
+        results.append({"url": url, "title": str(entry.get("note") or url)[:200],
+                        "password": str(entry.get("password") or query.get("pwd", [""])[0])[:64]})
+        if len(results) == 20:
+            break
+    return results
+
+
+def _render_pansou(task, provider, label):
+    url = task["url"]
+    key = f"pansou:{url}:{provider}"
+    with st.form(key):
+        keyword = st.text_input("资源搜索关键词", value=task["title"][:200], max_chars=200,
+                                help="点击搜索时，当前关键词会发给 PanSou。")
+        search = st.form_submit_button(f"搜索{label}资源")
+    if search:
+        st.session_state.pop("pansou_results", None)
+        if not keyword.strip():
+            st.warning("请输入资源名或关键词。")
+            return
+        try:
+            with st.spinner("正在搜索 PanSou…"):
+                results = _search_pansou(keyword.strip(), provider)
+            st.session_state["pansou_results"] = (key, results)
+            st.session_state.pop(f"{key}:result", None)
+        except (httpx.HTTPError, ValueError):
+            st.warning("PanSou 暂时无法返回结果。可以重试，或使用下方的手动搜索和填写入口。")
+            return
+
+    saved_key, results = st.session_state.get("pansou_results", (None, []))
+    if saved_key != key:
+        return
+    if not results:
+        st.info("没有搜到该网盘的候选链接，可以换个关键词。")
+        return
+
+    index = st.selectbox("PanSou 候选链接", range(len(results)), key=f"{key}:result",
+                         format_func=lambda i: results[i]["title"])
+    selected = results[index]
+    st.caption("分享有效性待核对。")
+    st.link_button("打开搜索结果", selected["url"])
+    if st.button("保存为候选", key=f"{key}:save"):
+        if work_queue.record_candidate(url, provider, selected["url"], selected["password"]):
+            st.rerun()
+        st.warning("这道题已有分享链接或已完成，请刷新后再查看。")
 
 
 def _choose_resource(task, provider, resources):
@@ -47,17 +135,24 @@ def _choose_resource(task, provider, resources):
             work_queue.attach_resource(url, provider, matches[index].url)
             st.rerun()
 
+    _render_pansou(task, provider, label)
+
     with st.form(f"candidate:{url}:{provider}"):
         candidate = st.text_input("候选资源链接", value=task["candidate"])
+        candidate_password = st.text_input("候选提取码（选填）", value=task["candidate_password"])
         if st.form_submit_button("保存候选"):
             candidate = candidate.strip()
             if _parse_https(candidate):
-                work_queue.record_candidate(url, provider, candidate)
-                st.rerun()
-            st.error("请输入完整的 HTTPS 资源链接。")
+                if work_queue.record_candidate(url, provider, candidate, candidate_password.strip()):
+                    st.rerun()
+                st.warning("这道题已有分享链接或已完成，请刷新后再查看。")
+            else:
+                st.error("请输入完整的 HTTPS 资源链接。")
 
     if task["candidate"] and _parse_https(task["candidate"]):
         st.link_button("打开已保存的候选资源", task["candidate"])
+        if task["candidate_password"]:
+            st.code(task["candidate_password"], language="text")
     search_query = urlencode({"wd": f"site:{host} {task['title']}"})
     st.link_button(f"搜索{label}分享", f"https://www.baidu.com/s?{search_query}")
     st.link_button(f"打开{label}", f"https://{host}/")
