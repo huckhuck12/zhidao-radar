@@ -356,7 +356,8 @@ def render_collection_controls(settings):
         elif job.error:
             st.error(f"采集失败：{job.error}")
         elif job.outcome["status"] == "blocked":
-            st.warning("百度要求安全验证或拒绝请求，本轮已停止。")
+            reason = job.outcome.get("reason") or "百度要求安全验证或拒绝请求"
+            st.warning(f"{reason}，本轮已停止。")
         elif job.outcome["status"] == "stopped":
             st.info("已停止采集。")
         else:

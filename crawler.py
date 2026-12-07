@@ -151,7 +151,7 @@ class Crawler:
         self._log = log_cb or (lambda msg, level="info": None)
         self._pw = None
         self._context = None
-        self.blocked = False
+        self.blocked_reason = ""
 
     async def __aenter__(self):
         self._pw = await async_playwright().start()
@@ -209,6 +209,23 @@ class Crawler:
         except Exception:
             return False
 
+    async def _check_restriction(self, page, response, stage: str) -> bool:
+        status = response.status if response is not None else None
+        if await self._is_blocked(page):
+            reason = "出现安全验证页"
+            if status is not None:
+                reason += f"（导航响应 HTTP {status}）"
+        elif status == 403:
+            reason = "请求被拒绝（HTTP 403）"
+        elif status == 429:
+            reason = "请求被限流（HTTP 429）"
+        else:
+            return False
+        if not self.blocked_reason:
+            self.blocked_reason = f"{stage} · {reason}"
+            self._log(f"{self.blocked_reason}，本轮已停止采集。", "warn")
+        return True
+
     async def _search_once(self, query: str, max_per_query: int, source: str = "zhidao"):
         """单次搜索指定来源，返回 (status, questions)；status ∈ ok/empty/blocked/error"""
         cfg = SOURCES[source]
@@ -222,19 +239,20 @@ class Crawler:
                 return "error", []
             await page.wait_for_timeout(600)
 
-            if resp.status in (403, 429) or await self._is_blocked(page):
+            stage = f"百度搜索（{cfg['name']}）"
+            if await self._check_restriction(page, resp, stage):
                 return "blocked", []
 
             try:
                 await page.wait_for_selector(RESULT_SELECTOR, timeout=8000)
             except Exception:
-                if await self._is_blocked(page):
+                if await self._check_restriction(page, resp, stage):
                     return "blocked", []
                 content = await page.content()
                 if "没有找到" in content or "未找到" in content:
                     self._log("  百度返回 0 条结果", "debug")
                     return "empty", []
-                self._log("  结果容器未出现，可能被风控降级", "warn")
+                self._log("  未识别到搜索结果区域，请查看采集日志", "warn")
                 return "error", []
 
             raw = await page.evaluate(EXTRACT_JS, RESULT_SELECTOR)
@@ -318,13 +336,11 @@ class Crawler:
                     "info" if res else "warn",
                 )
                 if status == "blocked":
-                    self.blocked = True
-                    self._log("百度要求安全验证或拒绝请求，本轮已停止采集。", "warn")
                     break
                 if not res:
                     retry.append((q, src))
                 await asyncio.sleep(interval + random.uniform(0, 1.5))
-            if self.blocked:
+            if self.blocked_reason:
                 pending = []
                 break
             pending = retry
@@ -362,15 +378,13 @@ class Crawler:
 
         async def one(q: Question):
             async with sem:
-                if self.blocked:
+                if self.blocked_reason:
                     return
                 page = await self._context.new_page()
                 try:
                     response = await page.goto(q.url, wait_until="domcontentloaded")
-                    if (response and response.status in (403, 429)) or await self._is_blocked(page):
-                        if not self.blocked:
-                            self._log("详情页触发安全验证，已停止继续补抓。", "warn")
-                        self.blocked = True
+                    stage = f"{SOURCES[q.source]['name']}详情页"
+                    if await self._check_restriction(page, response, stage):
                         return
                     data = await page.evaluate(DETAIL_JS)
                     t = (data.get("title") or "").strip()
@@ -414,8 +428,8 @@ async def collect_questions(
         log_cb=log_cb,
     ) as c:
         qs = await c.search(queries, max_per_query, interval, progress_cb, sources)
-        if qs and not c.blocked:
+        if qs and not c.blocked_reason:
             await c.enrich(qs)
-        if c.blocked and on_blocked:
-            on_blocked()
+        if c.blocked_reason and on_blocked:
+            on_blocked(c.blocked_reason)
         return qs

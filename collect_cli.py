@@ -26,10 +26,12 @@ async def run_collection(payload, stop_path):
         print(f"{level}\t{msg}", flush=True)
 
     status = "completed"
+    reason = ""
 
-    def mark_blocked():
-        nonlocal status
+    def mark_blocked(detail):
+        nonlocal status, reason
         status = "blocked"
+        reason = detail
 
     if stop_path and stop_path.exists():
         return {"status": "stopped", "rows": []}
@@ -53,7 +55,8 @@ async def run_collection(payload, stop_path):
                 await task
             return {"status": "stopped", "rows": []}
         await asyncio.wait({task}, timeout=0.2)
-    return {"status": status, "rows": [q.to_dict() for q in await task]}
+    rows = [q.to_dict() for q in await task]
+    return {"status": status, "reason": reason, "rows": rows}
 
 
 def main():
