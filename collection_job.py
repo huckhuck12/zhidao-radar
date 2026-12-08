@@ -20,6 +20,8 @@ class CollectionJob:
         self.error = None
         self.stop_requested = threading.Event()
         self.resume_requested = threading.Event()
+        self.qr_requested = threading.Event()
+        self.login_qr = None
         self.awaiting_verification = False
         self.interactive = "quark_account" in payload or bool(payload.get("baidu_login"))
         self.thread = threading.Thread(target=self._run, args=(payload,), daemon=True)
@@ -39,6 +41,7 @@ class CollectionJob:
                 stop_file = request.with_name("stop")
                 pause_file = request.with_name("verification")
                 resume_file = request.with_name("resume")
+                qr_image = request.with_name("login-qr.png")
                 output = request.with_name("worker.log")
                 request.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
                 command = [sys.executable, str(Path(__file__).with_name("collect_cli.py")),
@@ -55,6 +58,15 @@ class CollectionJob:
                         while process.poll() is None:
                             self._read_logs(reader)
                             self.awaiting_verification = pause_file.exists()
+                            if self.interactive and self.awaiting_verification:
+                                if self.qr_requested.is_set():
+                                    self.qr_requested.clear()
+                                    self.login_qr = None
+                                    qr_image.unlink(missing_ok=True)
+                                    request.with_name("capture-login-qr").touch()
+                                if qr_image.exists():
+                                    self.login_qr = (time.monotonic(), qr_image.read_bytes())
+                                    qr_image.unlink()
                             if self.resume_requested.is_set():
                                 self.resume_requested.clear()
                                 if self.awaiting_verification:
@@ -86,6 +98,7 @@ class CollectionJob:
             self.error = str(exc)
         finally:
             self.awaiting_verification = False
+            self.login_qr = None
 
 
 class BrowserJobs:

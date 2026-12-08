@@ -25,7 +25,7 @@ from resources import ResourceDB, Resource
 from crawler import Question, SOURCES
 from answerer import Answerer, AnswerLog
 from login_helper import STATE_PATH as LOGIN_STATE_PATH
-from resource_workflow import render_workflow, share_from_account
+from resource_workflow import render_login_qr, render_workflow, share_from_account
 from work_queue import answer_status, drive_accounts, question_key, record_requests, skipped_question_keys
 from collection_job import CollectionJob, browser_jobs
 
@@ -547,6 +547,7 @@ def _render_baidu_login():
             viewer = "/browser-verification/vnc.html?autoconnect=true&resize=scale&path=browser-verification%2Fwebsockify"
             st.markdown(f"[在新标签页打开百度登录窗口]({viewer})")
             st.caption("在百度首页点「登录」，按页面提示完成后，回到此处保存会话。")
+            render_login_qr(job, "baidu", "百度 App")
             if st.button("确认并保存百度登录"):
                 job.resume_requested.set()
         if st.button("关闭百度登录窗口", disabled=stopping):

@@ -2,6 +2,7 @@
 
 import os
 import re
+import time
 from urllib.parse import parse_qs, urlencode, urlsplit
 
 import httpx
@@ -239,6 +240,18 @@ def _choose_resource(task, provider, resources, account):
             st.rerun()
 
 
+def render_login_qr(job, provider, app_name):
+    if st.button("获取放大的登录二维码", key=f"{provider}_get_qr"):
+        job.qr_requested.set()
+    qr = job.login_qr
+    if qr and not job.qr_requested.is_set() and time.monotonic() - qr[0] < 45:
+        st.image(qr[1], width=240)
+        st.download_button("下载二维码", qr[1], f"{provider}-login.png", "image/png",
+                           key=f"{provider}_download_qr", on_click="ignore")
+        st.caption(f"保存到照片后，可在{app_name}的扫一扫中尝试从相册选图。"
+                   "二维码过期时，请在登录窗口刷新，再重新获取。")
+
+
 @st.fragment(run_every=1.0)
 def _render_quark_login(account):
     session = read_session()
@@ -257,8 +270,9 @@ def _render_quark_login(account):
     if active:
         if job.awaiting_verification and not job.stop_requested.is_set():
             viewer = "/browser-verification/vnc.html?autoconnect=true&resize=scale&path=browser-verification%2Fwebsockify"
-            iframe(viewer, height=520)
             st.markdown(f"[在新标签页打开夸克登录窗口]({viewer})")
+            render_login_qr(job, "quark", "夸克 App")
+            iframe(viewer, height=520)
             st.caption("在夸克官方页面登录指定账号，再点下方按钮保存会话。")
             bind = st.button("确认并绑定当前夸克登录")
             if bind:

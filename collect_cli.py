@@ -17,13 +17,34 @@ import json
 import sys
 from contextlib import suppress
 from pathlib import Path
+from urllib.parse import urlsplit
 
-from playwright.async_api import async_playwright
+from playwright.async_api import Error as PlaywrightError, async_playwright
 
 from crawler import collect_questions
 from browser_handoff import BrowserHandoff
 from login_helper import BAIDU_LOGIN_URL, save_baidu_session
+from login_qr import enlarge_login_qr
 from quark_transfer import ACCOUNT_URL, QuarkError, identity_from_response, save_session
+
+
+async def capture_login_qr(page, domain, directory, log):
+    url = urlsplit(page.url)
+    if url.scheme != "https" or not url.hostname or not (
+        url.hostname == domain or url.hostname.endswith("." + domain)
+    ):
+        log("请先打开官方页面的登录二维码。", "warn")
+        return
+    try:
+        image = enlarge_login_qr(await page.screenshot(timeout=3000))
+    except (PlaywrightError, OSError):
+        image = None
+    if image is None:
+        log("未找到唯一可识别的二维码。请让登录二维码完整显示，再重新获取。", "warn")
+        return
+    temporary = directory / "login-qr.tmp"
+    temporary.write_bytes(image)
+    temporary.replace(directory / "login-qr.png")
 
 
 async def run_browser_login(payload, stop_path):
@@ -66,8 +87,12 @@ async def run_browser_login(payload, stop_path):
             success="已保存百度登录会话。" if baidu else "已绑定夸克登录会话。",
             retry=("尚未检测到百度登录，请完成登录后再点保存。" if baidu else "夸克登录尚未确认。"),
         ))
+        qr_request = stop_path.with_name("capture-login-qr")
         try:
             while not task.done() and not stop_path.exists() and browser.is_connected():
+                if qr_request.exists():
+                    qr_request.unlink()
+                    await capture_login_qr(page, "baidu.com" if baidu else "quark.cn", stop_path.parent, log)
                 await asyncio.wait({task}, timeout=0.2)
             if task.done() and await task:
                 return {"status": "linked"}
