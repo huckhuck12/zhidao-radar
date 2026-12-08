@@ -123,12 +123,20 @@ def set_drive_account(provider, account):
         """, (provider, account))
 
 
-def record_candidate(url, provider, candidate, password=""):
+def record_candidate(url, provider, candidate, password="", *, expected=None):
+    current_candidate, current_share, current_password = expected if expected is not None else (None, None, None)
     with _database() as db:
         updated = db.execute("""
             UPDATE requests SET provider = ?, candidate = ?
             WHERE url = ? AND answered = 0
-        """, (provider, candidate, url)).rowcount
+            AND NOT EXISTS (
+                SELECT 1 FROM skipped_questions WHERE question_key = question_key(requests.url)
+            )
+            AND (? IS NULL OR (
+                candidate = ? AND share_url = ? AND
+                COALESCE((SELECT password FROM candidate_codes WHERE candidate_codes.url = requests.url), '') = ?
+            ))
+        """, (provider, candidate, url, current_candidate, current_candidate, current_share, current_password)).rowcount
         if updated:
             db.execute("""
                 INSERT INTO candidate_codes (url, password) VALUES (?, ?)

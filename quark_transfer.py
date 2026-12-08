@@ -22,6 +22,10 @@ class QuarkError(RuntimeError):
     pass
 
 
+class QuarkShareUnavailable(QuarkError):
+    pass
+
+
 class QuarkRejected(QuarkError):
     def __init__(self, message, provider_message=""):
         super().__init__(message)
@@ -125,13 +129,13 @@ def preview_candidate(url, password, account):
         except QuarkRejected as exc:
             message = exc.provider_message
             if re.search(r"(提取码|访问码).*(错误|不正确|无效|不能为空)|(?:invalid|incorrect|wrong) passcode", message, re.I):
-                raise QuarkError("提取码不正确或缺失，请核对后再试。") from exc
+                raise QuarkShareUnavailable("提取码不正确或缺失，请核对后再试。") from exc
             if re.search(r"分享.*(失效|过期|取消|不存在)|share (?:expired|not found)", message, re.I):
-                raise QuarkError("夸克提示该分享已失效或不存在。") from exc
+                raise QuarkShareUnavailable("夸克提示该分享已失效或不存在。") from exc
             raise
     files = detail["data"]["list"]
     if not files:
-        raise QuarkError("分享根目录没有可预览的文件。")
+        raise QuarkShareUnavailable("分享根目录没有可预览的文件。")
     names = [str(item.get("file_name") or "未命名项目") for item in files[:10]]
     return names, len(files) > len(names) or int(detail.get("metadata", {}).get("_total") or 0) > len(names)
 

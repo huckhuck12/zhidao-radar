@@ -11,7 +11,9 @@ from streamlit.components.v1 import iframe
 
 import work_queue
 from collection_job import CollectionJob, browser_jobs
-from quark_transfer import QuarkError, create_candidate_share, preview_candidate, read_session, save_candidate
+from quark_transfer import (
+    QuarkError, QuarkShareUnavailable, create_candidate_share, preview_candidate, read_session, save_candidate,
+)
 from playwright.sync_api import Error as PlaywrightError
 from resources import Resource, ResourceDB
 
@@ -198,6 +200,87 @@ def _render_pansou(task, provider, label, account):
         st.warning("这道题已有分享链接或已完成，请刷新后再查看。")
 
 
+def _save_quark_share(task, resources, account, candidate, title):
+    link, code = create_candidate_share(candidate, title, account)
+    resources.save_share(Resource(title, [title], link, code, "", account=account))
+    work_queue.attach_resource(task["url"], "quark", link)
+
+
+def _prepare_quark_review(task, account):
+    if _share_provider(task["candidate"]) == "quark":
+        candidates = [{"url": task["candidate"], "password": task["candidate_password"],
+                       "title": task["title"]}]
+    else:
+        candidates = []
+        for query in _search_variants(_resource_keyword(task["title"])[:200]):
+            candidates = _search_pansou(query, "quark")
+            if candidates:
+                break
+    if not candidates:
+        raise QuarkError("没有找到夸克资源，可以在手动处理里换关键词。")
+
+    for candidate in candidates[:3]:
+        try:
+            names, more = preview_candidate(candidate["url"], candidate["password"], account)
+        except QuarkShareUnavailable:
+            continue
+        return candidate, names, more
+    raise QuarkError("前 3 个候选无法读取，请在手动处理中查看其他结果或更换关键词。")
+
+
+def _render_quark_review(task, resources, account):
+    st.subheader("审核夸克资源")
+    session = read_session()
+    if session.get("account") != account or not session.get("identity"):
+        st.caption("在上方绑定夸克账号后，即可准备待审核资源。")
+        return
+
+    review_key = (task["url"], task["title"], task["candidate"], task["candidate_password"], account)
+    if st.button("查找并准备审核", key="prepare_quark_review"):
+        st.session_state.pop("quark_review", None)
+        try:
+            with st.spinner("正在查找资源并验证夸克链接…"):
+                review = _prepare_quark_review(task, account)
+            st.session_state["quark_review"] = (review_key, review)
+        except QuarkError as exc:
+            st.warning(str(exc))
+        except (httpx.HTTPError, PlaywrightError, OSError, ValueError, KeyError, TypeError):
+            st.warning("暂时无法准备审核，可以重试或打开手动处理。")
+
+    saved = st.session_state.get("quark_review")
+    if not saved or saved[0] != review_key:
+        return
+    candidate, names, more = saved[1]
+    st.text(candidate["title"])
+    st.link_button("打开候选分享", candidate["url"])
+    st.text("\n".join(names))
+    if more:
+        st.caption("仅显示分享根目录前 10 项。")
+    if st.button("审核通过，转存并生成草稿", type="primary"):
+        try:
+            with st.spinner("正在转存并生成分享链接…"):
+                expected = (task["candidate"], task["share_url"], task["candidate_password"])
+                if not work_queue.record_candidate(
+                    task["url"], "quark", candidate["url"], candidate["password"], expected=expected,
+                ):
+                    raise QuarkError("此问题的状态已变更，请刷新后重试。")
+                retry_key = (task["url"], task["title"], candidate["url"], candidate["password"], account)
+                st.session_state["quark_review"] = (retry_key, saved[1])
+                save_candidate(candidate["url"], candidate["password"], account)
+                title = _resource_keyword(task["title"]) or "夸克网盘资源"
+                _save_quark_share(task, resources, account, candidate["url"], title)
+            st.session_state.pop("quark_review", None)
+            st.rerun()
+        except QuarkError as exc:
+            st.warning(str(exc))
+        except (PlaywrightError, OSError, ValueError, KeyError, TypeError):
+            st.warning("夸克操作未确认，可以重新审核并继续。")
+    if st.button("改为手动挑选"):
+        st.session_state.pop("quark_review", None)
+        st.session_state[f"manual_resource:{task['url']}"] = True
+        st.rerun()
+
+
 def _choose_resource(task, provider, resources, account):
     url = task["url"]
     label, host = PROVIDERS[provider]
@@ -259,9 +342,7 @@ def _choose_resource(task, provider, resources, account):
             if st.form_submit_button("一键生成分享链接", disabled=not linked):
                 try:
                     title = task["title"].strip() or "夸克网盘资源"
-                    link, code = create_candidate_share(task["candidate"], title, account)
-                    resources.save_share(Resource(title, [title], link, code, "", account=account))
-                    work_queue.attach_resource(url, provider, link)
+                    _save_quark_share(task, resources, account, task["candidate"], title)
                     st.rerun()
                 except QuarkError as exc:
                     st.error(str(exc))
@@ -408,4 +489,10 @@ def render_workflow():
                             format_func=lambda key: PROVIDERS[key][0], key=f"provider:{url}")
     if share_url:
         st.warning("请核对原关联资源，并保存指定账号创建的分享。")
-    _choose_resource(task, provider, resources, accounts.get(provider, ""))
+    account = accounts.get(provider, "")
+    if provider == "quark":
+        _render_quark_review(task, resources, account)
+        with st.expander("手动处理", expanded=st.session_state.get(f"manual_resource:{url}", False)):
+            _choose_resource(task, provider, resources, account)
+    else:
+        _choose_resource(task, provider, resources, account)
