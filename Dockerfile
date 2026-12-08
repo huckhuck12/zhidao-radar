@@ -16,6 +16,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends libatomic1 libg
     && rm -rf /var/lib/apt/lists/*
 
 COPY *.py ./
+COPY review_static/ ./review_static/
 COPY nginx.conf ./
 COPY data/*.example.json ./data/
 RUN groupadd --gid 1000 app && useradd --uid 1000 --gid 1000 --create-home app \
@@ -23,5 +24,5 @@ RUN groupadd --gid 1000 app && useradd --uid 1000 --gid 1000 --create-home app \
 USER app
 EXPOSE 8501
 HEALTHCHECK --interval=5s --timeout=3s --start-period=10s --retries=5 \
-    CMD ["python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8501/_stcore/health', timeout=2).close()"]
+    CMD ["python", "-c", "import urllib.request; [urllib.request.urlopen('http://127.0.0.1:8501'+path, timeout=1).close() for path in ('/_stcore/health', '/review/health')]"]
 CMD ["python", "container_start.py"]

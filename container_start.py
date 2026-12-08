@@ -1,4 +1,4 @@
-"""Start the local HTTP proxy and Streamlit inside the Docker container."""
+"""Start the local HTTP proxy and both web services inside the container."""
 
 import signal
 import subprocess
@@ -16,9 +16,11 @@ def main():
     signal.signal(signal.SIGINT, shutdown)
     try:
         processes.append(subprocess.Popen(["nginx", "-c", "/app/nginx.conf", "-g", "daemon off;"]))
+        processes.append(subprocess.Popen([sys.executable, "review_web.py"]))
         processes.append(subprocess.Popen([
             sys.executable, "-m", "streamlit", "run", "app.py", "--server.address=127.0.0.1",
             "--server.port=8502", "--server.headless=true", "--browser.gatherUsageStats=false",
+            "--server.baseUrlPath=panel",
         ]))
         while all(process.poll() is None for process in processes):
             time.sleep(0.25)

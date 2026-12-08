@@ -42,6 +42,14 @@ jobs:
           from browser_handoff import BrowserHandoff
 
           async def verify():
+              with urlopen("http://127.0.0.1:8501/", timeout=3) as page:
+                  assert page.geturl().endswith("/review/")
+                  assert "/review/assets/review.js" in page.read().decode()
+              with urlopen("http://127.0.0.1:8501/review/api/questions", timeout=3) as page:
+                  import json
+                  assert isinstance(json.load(page)["questions"], list)
+              with urlopen("http://127.0.0.1:8501/panel/", timeout=3) as page:
+                  assert page.status == 200
               with urlopen("http://127.0.0.1:8501/browser-verification/vnc.html", timeout=3) as page:
                   assert "noVNC" in page.read().decode()
               try:

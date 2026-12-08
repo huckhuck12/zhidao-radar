@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>资源审核工作台</title>
+  <link href="/review/assets/review.css" rel="stylesheet">
+  <script src="/review/assets/review.js" defer></script>
+</head>
+<body>
+  <header class="masthead">
+    <div class="header-inner">
+      <a class="brand" href="/review/"><span class="brand-mark" aria-hidden="true">✓</span>审核工作台</a>
+      <nav aria-label="工作台导航">
+        <a href="/panel/?section=collection">采集</a>
+        <a href="/panel/?section=library">资源库</a>
+        <a href="/panel/">账号设置</a>
+      </nav>
+    </div>
+  </header>
+  <main class="workspace">
+    <section class="queue" aria-labelledby="queue-title">
+      <div class="queue-header">
+        <h1 id="queue-title">问题队列</h1>
+        <button id="refresh" class="plain" type="button">刷新</button>
+      </div>
+      <div class="filters" aria-label="问题状态">
+        <button type="button" data-state="pending" aria-pressed="true">待回答 <span>0</span></button>
+        <button type="button" data-state="skipped" aria-pressed="false">已跳过 <span>0</span></button>
+        <button type="button" data-state="answered" aria-pressed="false">已回答 <span>0</span></button>
+      </div>
+      <p id="queue-message" class="hint" role="status"></p>
+      <ul id="questions" class="questions"></ul>
+    </section>
+    <section id="detail" class="detail" aria-label="当前问题">
+      <p class="empty">从队列选择一道问题。</p>
+    </section>
+  </main>
+</body>
+</html>

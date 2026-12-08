@@ -364,9 +364,15 @@ def render_collection_controls(settings):
 
 
 st.title("百度知道答题助手")
-workflow_tab, tab1, tab2, tab3, tab4 = st.tabs([
-    "处理问题", "采集", "资源库", "自动答题", "记录"
-])
+labels = ["处理问题", "采集", "资源库", "自动答题", "记录"]
+entry = {"collection": "采集", "library": "资源库"}.get(st.query_params.get("section"))
+if entry:
+    labels.remove(entry)
+    labels.insert(0, entry)
+if os.environ.get("BROWSER_HANDOFF") == "1":
+    st.link_button("返回审核工作台", "/review/")
+tabs = dict(zip(labels, st.tabs(labels)))
+workflow_tab, tab1, tab2, tab3, tab4 = (tabs[name] for name in ("处理问题", "采集", "资源库", "自动答题", "记录"))
 with workflow_tab:
     render_workflow()
 

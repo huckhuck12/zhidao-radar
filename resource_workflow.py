@@ -151,7 +151,12 @@ def _render_candidate_preview(url, password, account, key):
             st.caption("仅显示前 10 项。")
 
 
-@st.fragment
+def _save_pansou_candidate(url, provider, selected, feedback_key):
+    st.session_state[feedback_key] = work_queue.record_candidate(
+        url, provider, selected["url"], selected["password"],
+    )
+
+
 def _render_pansou(task, provider, label, account):
     url = task["url"]
     key = f"pansou:{url}:{provider}"
@@ -198,10 +203,14 @@ def _render_pansou(task, provider, label, account):
     st.link_button("打开搜索结果", selected["url"])
     if provider == "quark" and account:
         _render_candidate_preview(selected["url"], selected["password"], account, key)
-    if st.button("保存为候选", key=f"{key}:save"):
-        if work_queue.record_candidate(url, provider, selected["url"], selected["password"]):
-            st.rerun(scope="app")
-        st.warning("这道题已有分享链接或已完成，请刷新后再查看。")
+    feedback_key = f"{key}:saved"
+    st.button("保存为候选", key=f"{key}:save", on_click=_save_pansou_candidate,
+              args=(url, provider, selected, feedback_key))
+    saved_candidate = st.session_state.pop(feedback_key, None)
+    if saved_candidate is True:
+        st.success("已保存为候选。")
+    elif saved_candidate is False:
+        st.warning("当前问题状态已变更，候选未保存。")
 
 
 def _save_quark_share(task, resources, account, candidate, title):
@@ -291,7 +300,7 @@ def _render_quark_review(task, resources, account):
                 title = _resource_keyword(task["title"]) or "夸克网盘资源"
                 _save_quark_share(task, resources, account, candidate["url"], title)
             st.session_state.pop("quark_review", None)
-            st.rerun()
+            st.rerun(scope="fragment")
         except QuarkError as exc:
             st.warning(str(exc))
         except (PlaywrightError, OSError, sqlite3.Error, ValueError, KeyError, TypeError):
@@ -301,7 +310,7 @@ def _render_quark_review(task, resources, account):
     if st.button("改为手动挑选"):
         st.session_state.pop("quark_review", None)
         st.session_state[f"manual_resource:{task['url']}"] = True
-        st.rerun()
+        st.rerun(scope="fragment")
 
 
 def _choose_resource(task, provider, resources, account):
@@ -317,10 +326,10 @@ def _choose_resource(task, provider, resources, account):
         if share_from_account(matched, {provider: account}):
             if st.button("使用已转存的分享"):
                 work_queue.attach_resource(url, provider, matched.url)
-                st.rerun()
+                st.rerun(scope="fragment")
         elif st.button("选为转存候选"):
             if work_queue.record_candidate(url, provider, matched.url, matched.password):
-                st.rerun()
+                st.rerun(scope="fragment")
 
     _render_pansou(task, provider, label, account)
 
@@ -331,7 +340,7 @@ def _choose_resource(task, provider, resources, account):
             candidate = candidate.strip()
             if _parse_https(candidate):
                 if work_queue.record_candidate(url, provider, candidate, candidate_password.strip()):
-                    st.rerun()
+                    st.rerun(scope="fragment")
                 st.warning("这道题已有分享链接或已完成，请刷新后再查看。")
             else:
                 st.error("请输入完整的 HTTPS 资源链接。")
@@ -357,7 +366,7 @@ def _choose_resource(task, provider, resources, account):
             if st.form_submit_button("一键保存到夸克", disabled=not linked):
                 try:
                     save_candidate(task["candidate"], task["candidate_password"], account)
-                    st.rerun()
+                    st.rerun(scope="fragment")
                 except QuarkError as exc:
                     st.error(str(exc))
                 except (PlaywrightError, OSError, ValueError, KeyError, TypeError):
@@ -366,7 +375,7 @@ def _choose_resource(task, provider, resources, account):
                 try:
                     title = task["title"].strip() or "夸克网盘资源"
                     _save_quark_share(task, resources, account, task["candidate"], title)
-                    st.rerun()
+                    st.rerun(scope="fragment")
                 except QuarkError as exc:
                     st.error(str(exc))
                 except (PlaywrightError, OSError, ValueError, KeyError, TypeError):
@@ -394,7 +403,7 @@ def _choose_resource(task, provider, resources, account):
             resources.save_share(Resource(name.strip(), tags, share_url, password.strip() or embedded_password, "",
                                           account=account))
             work_queue.attach_resource(url, provider, share_url)
-            st.rerun()
+            st.rerun(scope="fragment")
 
 
 def render_login_qr(job, provider, app_name):
@@ -423,7 +432,7 @@ def _render_quark_login(account):
             job = CollectionJob({"quark_account": account})
             browser_jobs.quark = job
             job.thread.start()
-            st.rerun()
+            st.rerun(scope="fragment")
     if active:
         if job.awaiting_verification and not job.stop_requested.is_set():
             viewer = "/browser-verification/vnc.html?autoconnect=true&resize=scale&path=browser-verification%2Fwebsockify"
@@ -507,8 +516,9 @@ def _render_question_queue():
     accounts = work_queue.drive_accounts()
     resources = ResourceDB()
     quark_account = accounts.get("quark")
-    if quark_account and _share_provider(task["candidate"]) == "quark":
-        _render_quark_transfer_status(task["candidate"], quark_account)
+    with st.container():
+        if quark_account and _share_provider(task["candidate"]) == "quark":
+            _render_quark_transfer_status(task["candidate"], quark_account)
     share_url = task["share_url"]
     resource = next((item for item in resources.resources if item.url == share_url), None) if share_url else None
     if resource and share_from_account(resource, accounts):
@@ -516,7 +526,7 @@ def _render_question_queue():
         st.caption("复制上面的回答，到原问题页面提交。确认发布后再标记完成。")
         if st.button("标记为已回答"):
             work_queue.record_answer(url, share_url)
-            st.rerun()
+            st.rerun(scope="fragment")
         return
 
     provider = st.selectbox("保存到网盘", list(PROVIDERS),
