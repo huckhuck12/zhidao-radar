@@ -107,6 +107,28 @@ def save_candidate(url, password, account):
         return _save_to_root(request, share_id, password, identity)
 
 
+def read_transfer_status(url, account):
+    share_id = _share_id(url)
+    session = read_session()
+    identity = session.get("identity") or {}
+    owner = identity.get("uid") or identity.get("nickname")
+    if not owner or session.get("account") != account or not TRANSFERS.exists():
+        return "unrecorded", 0
+    with closing(sqlite3.connect(f"{TRANSFERS.resolve().as_uri()}?mode=ro", uri=True)) as db:
+        if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='transfers'").fetchone():
+            return "unrecorded", 0
+        row = db.execute("SELECT task, fids FROM transfers WHERE account=? AND share=?", (owner, share_id)).fetchone()
+    if row is None:
+        return "unrecorded", 0
+    task, fids = row
+    saved = json.loads(fids) if fids else []
+    if not isinstance(saved, list):
+        raise ValueError("Invalid saved Quark file IDs")
+    if saved:
+        return "confirmed", len(saved)
+    return ("pending" if task else "unknown"), 0
+
+
 def _share_token(request, share_id, password):
     return _call(request, "POST", "share/sharepage/token",
                  data={"pwd_id": share_id, "passcode": password})["data"]["stoken"]

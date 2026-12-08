@@ -2,6 +2,7 @@
 
 import os
 import re
+import sqlite3
 import time
 from urllib.parse import parse_qs, urlencode, urlsplit
 
@@ -12,7 +13,8 @@ from streamlit.components.v1 import iframe
 import work_queue
 from collection_job import CollectionJob, browser_jobs
 from quark_transfer import (
-    QuarkError, QuarkShareUnavailable, create_candidate_share, preview_candidate, read_session, save_candidate,
+    QuarkError, QuarkShareUnavailable, create_candidate_share, preview_candidate, read_session, read_transfer_status,
+    save_candidate,
 )
 from playwright.sync_api import Error as PlaywrightError
 from resources import Resource, ResourceDB
@@ -149,6 +151,7 @@ def _render_candidate_preview(url, password, account, key):
             st.caption("仅显示前 10 项。")
 
 
+@st.fragment
 def _render_pansou(task, provider, label, account):
     url = task["url"]
     key = f"pansou:{url}:{provider}"
@@ -161,10 +164,11 @@ def _render_pansou(task, provider, label, account):
         site_query = f"site:{site} {keyword}"
         baidu_query = urlencode({"wd": site_query})
         bing_query = urlencode({"q": site_query})
-        st.markdown(f"[百度搜索](https://www.baidu.com/s?{baidu_query}) · "
-                    f"[Bing 搜索](https://www.bing.com/search?{bing_query}) · "
-                    "[打开盘搜搜](https://www.pansoso.com/)")
-        st.caption("盘搜搜以百度网盘为主。外部搜到的分享可粘贴到下方候选栏。")
+        with st.popover("备用搜索"):
+            st.markdown(f"[百度搜索](https://www.baidu.com/s?{baidu_query})\n\n"
+                        f"[Bing 搜索](https://www.bing.com/search?{bing_query})\n\n"
+                        "[打开盘搜搜](https://www.pansoso.com/)")
+            st.caption("外部搜到的分享可粘贴到候选栏。")
     if search:
         st.session_state.pop("pansou_results", None)
         try:
@@ -176,7 +180,7 @@ def _render_pansou(task, provider, label, account):
             st.session_state["pansou_results"] = (key, keyword, query, results)
             st.session_state.pop(f"{key}:result", None)
         except (httpx.HTTPError, ValueError):
-            st.warning("PanSou 暂时无法返回结果。可以重试，或使用上方的外部搜索。")
+            st.warning("PanSou 暂时无法返回结果。可以重试，或打开「备用搜索」。")
             return
 
     saved = st.session_state.get("pansou_results")
@@ -196,7 +200,7 @@ def _render_pansou(task, provider, label, account):
         _render_candidate_preview(selected["url"], selected["password"], account, key)
     if st.button("保存为候选", key=f"{key}:save"):
         if work_queue.record_candidate(url, provider, selected["url"], selected["password"]):
-            st.rerun()
+            st.rerun(scope="app")
         st.warning("这道题已有分享链接或已完成，请刷新后再查看。")
 
 
@@ -204,6 +208,22 @@ def _save_quark_share(task, resources, account, candidate, title):
     link, code = create_candidate_share(candidate, title, account)
     resources.save_share(Resource(title, [title], link, code, "", account=account))
     work_queue.attach_resource(task["url"], "quark", link)
+
+
+def _render_quark_transfer_status(candidate, account):
+    try:
+        status, count = read_transfer_status(candidate, account)
+    except (OSError, sqlite3.Error, ValueError):
+        st.warning("暂时无法读取转存记录。")
+        return
+    if status == "confirmed":
+        st.success(f"夸克已确认转存 {count} 项到绑定账号的根目录。")
+    elif status == "pending":
+        st.info("转存任务已提交，夸克尚未确认成功。可再次点击转存查询结果。")
+    elif status == "unknown":
+        st.warning("上次转存结果未知，请在夸克根目录核对。")
+    else:
+        st.caption("当前候选暂无转存记录。")
 
 
 def _prepare_quark_review(task, account):
@@ -257,6 +277,7 @@ def _render_quark_review(task, resources, account):
     if more:
         st.caption("仅显示分享根目录前 10 项。")
     if st.button("审核通过，转存并生成草稿", type="primary"):
+        saved_count = None
         try:
             with st.spinner("正在转存并生成分享链接…"):
                 expected = (task["candidate"], task["share_url"], task["candidate_password"])
@@ -266,15 +287,17 @@ def _render_quark_review(task, resources, account):
                     raise QuarkError("此问题的状态已变更，请刷新后重试。")
                 retry_key = (task["url"], task["title"], candidate["url"], candidate["password"], account)
                 st.session_state["quark_review"] = (retry_key, saved[1])
-                save_candidate(candidate["url"], candidate["password"], account)
+                saved_count = len(save_candidate(candidate["url"], candidate["password"], account))
                 title = _resource_keyword(task["title"]) or "夸克网盘资源"
                 _save_quark_share(task, resources, account, candidate["url"], title)
             st.session_state.pop("quark_review", None)
             st.rerun()
         except QuarkError as exc:
             st.warning(str(exc))
-        except (PlaywrightError, OSError, ValueError, KeyError, TypeError):
+        except (PlaywrightError, OSError, sqlite3.Error, ValueError, KeyError, TypeError):
             st.warning("夸克操作未确认，可以重新审核并继续。")
+        if saved_count is not None:
+            st.success(f"夸克已确认转存 {saved_count} 项。可以重试生成回答草稿。")
     if st.button("改为手动挑选"):
         st.session_state.pop("quark_review", None)
         st.session_state[f"manual_resource:{task['url']}"] = True
@@ -333,8 +356,8 @@ def _choose_resource(task, provider, resources, account):
                 st.caption("请先在上方的「指定网盘账号」里绑定夸克登录。")
             if st.form_submit_button("一键保存到夸克", disabled=not linked):
                 try:
-                    count = len(save_candidate(task["candidate"], task["candidate_password"], account))
-                    st.success(f"夸克已确认保存 {count} 项。")
+                    save_candidate(task["candidate"], task["candidate_password"], account)
+                    st.rerun()
                 except QuarkError as exc:
                     st.error(str(exc))
                 except (PlaywrightError, OSError, ValueError, KeyError, TypeError):
@@ -423,14 +446,6 @@ def _render_quark_login(account):
 
 
 def render_workflow():
-    rows = work_queue.list_requests()
-    queues = {"待回答": {}, "已跳过": {}, "已回答": {}}
-    for row in rows:
-        status = "已回答" if row["answered"] else "已跳过" if row["skipped"] else "待回答"
-        queues[status][row["url"]] = row
-    view = st.radio("问题状态", list(queues), horizontal=True, key="workflow_status",
-                    format_func=lambda status: f"{status} {len(queues[status])}")
-
     accounts = work_queue.drive_accounts()
     with st.expander("指定网盘账号（夸克扫码登录）", expanded=not accounts.get("quark")):
         with st.form("drive_accounts"):
@@ -447,6 +462,24 @@ def render_workflow():
             _render_quark_login(accounts["quark"])
         elif not accounts.get("quark"):
             st.caption("填写夸克昵称或账号备注并保存，扫码登录按钮就会显示在这里。")
+    _render_question_queue()
+
+
+def _set_question_skipped(url, skipped, selection_key):
+    work_queue.set_question_skipped(url, skipped)
+    st.session_state.pop(selection_key, None)
+
+
+@st.fragment
+def _render_question_queue():
+    rows = work_queue.list_requests()
+    queues = {"待回答": {}, "已跳过": {}, "已回答": {}}
+    for row in rows:
+        status = "已回答" if row["answered"] else "已跳过" if row["skipped"] else "待回答"
+        queues[status][row["url"]] = row
+    view = st.radio("问题状态", list(queues), horizontal=True, key="workflow_status",
+                    format_func=lambda status: f"{status} {len(queues[status])}")
+
     tasks = queues[view]
     if not tasks:
         st.info("先在「采集」里搜集求资源的问题。" if not rows else f"暂无{view}的问题。")
@@ -466,14 +499,16 @@ def render_workflow():
         return
 
     skipped = view == "已跳过"
-    if actions.button("恢复为待回答" if skipped else "跳过此问题", use_container_width=True):
-        work_queue.set_question_skipped(url, not skipped)
-        del st.session_state[selection_key]
-        st.rerun()
+    actions.button("恢复为待回答" if skipped else "跳过此问题", use_container_width=True,
+                   on_click=_set_question_skipped, args=(url, not skipped, selection_key))
     if skipped:
         return
 
+    accounts = work_queue.drive_accounts()
     resources = ResourceDB()
+    quark_account = accounts.get("quark")
+    if quark_account and _share_provider(task["candidate"]) == "quark":
+        _render_quark_transfer_status(task["candidate"], quark_account)
     share_url = task["share_url"]
     resource = next((item for item in resources.resources if item.url == share_url), None) if share_url else None
     if resource and share_from_account(resource, accounts):
