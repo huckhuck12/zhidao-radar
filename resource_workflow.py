@@ -284,7 +284,7 @@ def render_workflow():
                     format_func=lambda status: f"{status} {len(queues[status])}")
 
     accounts = work_queue.drive_accounts()
-    with st.expander("指定网盘账号"):
+    with st.expander("指定网盘账号（夸克扫码登录）", expanded=not accounts.get("quark")):
         with st.form("drive_accounts"):
             account_fields = {
                 key: st.text_input(f"{label}账号标识", value=accounts.get(key, ""),
@@ -297,6 +297,8 @@ def render_workflow():
                 st.rerun()
         if accounts.get("quark") and os.environ.get("BROWSER_HANDOFF") == "1":
             _render_quark_login(accounts["quark"])
+        elif not accounts.get("quark"):
+            st.caption("填写夸克昵称或账号备注并保存，扫码登录按钮就会显示在这里。")
     tasks = queues[view]
     if not tasks:
         st.info("先在「采集」里搜集求资源的问题。" if not rows else f"暂无{view}的问题。")

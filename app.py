@@ -107,26 +107,21 @@ with st.sidebar:
         if LOGIN_STATE_PATH.exists():
             st.success("✅ 已保存登录会话")
             st.caption(f"文件: {LOGIN_STATE_PATH.name}")
-            if st.button("🔄 重新登录", use_container_width=True):
-                import subprocess
+        else:
+            if not settings.get("baidu_cookie"):
+                st.warning("⚠️ 未登录，答题会失败")
+        if os.name == "nt":
+            logged_in = LOGIN_STATE_PATH.exists()
+            if st.button("🔄 重新登录百度" if logged_in else "🔑 手动登录百度",
+                         type="secondary" if logged_in else "primary", use_container_width=True):
                 subprocess.Popen(
-                    [".\\venv\\Scripts\\python.exe", "login_helper.py"],
+                    [sys.executable, "login_helper.py"],
                     creationflags=subprocess.CREATE_NEW_CONSOLE,
                 )
                 st.info("已在新窗口打开浏览器，请按提示登录")
-        else:
-            st.warning("⚠️ 未登录，答题会失败")
-            if st.button("🔑 手动登录（推荐）", type="primary", use_container_width=True):
-                import subprocess
-                subprocess.Popen(
-                    [".\\venv\\Scripts\\python.exe", "login_helper.py"],
-                    creationflags=subprocess.CREATE_NEW_CONSOLE,
-                )
-                st.info("已在新窗口打开浏览器，登录完成后回到终端按回车保存")
 
         # Cookie（备选方案）
         with st.expander("🔑 高级：手动填 Cookie（备选）", expanded=False):
-            st.caption("仅当「手动登录」无法使用时才需要填这个")
             cookie = st.text_area(
                 "百度 Cookie 字符串",
                 value=settings.get("baidu_cookie", ""),
@@ -605,7 +600,7 @@ def _render_answer_tab():
         has_login = LOGIN_STATE_PATH.exists() or bool(settings.get("baidu_cookie"))
         can_answer = has_login and bool(pairs)
         if not has_login:
-            st.warning("⚠️ 先在左侧完成登录（点「手动登录」按钮）")
+            st.warning("请先在侧栏的「登录状态」下配置百度登录。")
 
         if st.button("🚀 开始自动答题", disabled=not can_answer or st.session_state["is_answering"],
                      type="primary", use_container_width=True):
