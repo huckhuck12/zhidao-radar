@@ -7,12 +7,15 @@
     venv\\Scripts\\python.exe login_helper.py
 """
 
+import json
 import time
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 
 from playwright.sync_api import sync_playwright
 
 STATE_PATH = Path("data/login_state.json")
+BAIDU_LOGIN_URL = "https://www.baidu.com/"
 POLL_INTERVAL = 2          # 秒
 REPORT_INTERVAL = 15       # 每隔多久打印一次等待提示
 TIMEOUT_SECONDS = 600      # 最长等待 10 分钟
@@ -36,6 +39,33 @@ def _has_login(context) -> bool:
     except Exception:
         pass
     return False
+
+
+def save_baidu_session(state):
+    """Save the signed-in Baidu session for Answerer."""
+    cookies = []
+    for cookie in state["cookies"]:
+        domain = cookie["domain"].lstrip(".").lower()
+        if domain == "baidu.com" or domain.endswith(".baidu.com"):
+            cookies.append(cookie)
+    if not any(
+        cookie["name"] == "BDUSS" and cookie["value"]
+        and cookie["domain"] in (".baidu.com", "zhidao.baidu.com")
+        and (cookie["expires"] == -1 or cookie["expires"] > time.time())
+        for cookie in cookies
+    ):
+        return False
+
+    STATE_PATH.parent.mkdir(parents=True, exist_ok=True)
+    with NamedTemporaryFile(mode="w", encoding="utf-8", dir=STATE_PATH.parent, delete=False) as writer:
+        temporary = Path(writer.name)
+        try:
+            json.dump({"cookies": cookies, "origins": []}, writer)
+            writer.close()
+            temporary.replace(STATE_PATH)
+        finally:
+            temporary.unlink(missing_ok=True)
+    return True
 
 
 def main():

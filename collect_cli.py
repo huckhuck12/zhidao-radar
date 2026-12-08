@@ -22,22 +22,28 @@ from playwright.async_api import async_playwright
 
 from crawler import collect_questions
 from browser_handoff import BrowserHandoff
+from login_helper import BAIDU_LOGIN_URL, save_baidu_session
 from quark_transfer import ACCOUNT_URL, QuarkError, identity_from_response, save_session
 
 
-async def run_quark(payload, stop_path):
+async def run_browser_login(payload, stop_path):
     def log(message, level):
         print(f"{level}\t{message}", flush=True)
 
     handoff = BrowserHandoff(stop_path.parent, log, timeout=600)
-    account = payload["quark_account"]
+    baidu = payload.get("baidu_login", False)
+    account = payload.get("quark_account")
     async with async_playwright() as pw:
         browser = await pw.chromium.launch(headless=False, args=["--window-size=1024,768", "--window-position=0,0"])
         context = await browser.new_context(no_viewport=True)
         page = await context.new_page()
-        navigation = asyncio.create_task(page.goto("https://pan.quark.cn/", wait_until="domcontentloaded"))
+        url = BAIDU_LOGIN_URL if baidu else "https://pan.quark.cn/"
+        navigation = asyncio.create_task(page.goto(url, wait_until="domcontentloaded"))
 
         async def confirm_login():
+            if baidu:
+                return save_baidu_session(await context.storage_state())
+
             try:
                 response = await context.request.get(ACCOUNT_URL, params={"fr": "pc", "platform": "pc"},
                                                      timeout=6000, max_redirects=0)
@@ -54,8 +60,11 @@ async def run_quark(payload, stop_path):
             return True
 
         task = asyncio.create_task(handoff.wait(
-            confirm_login, notice="请在夸克官方页面扫码，再回面板绑定登录。",
-            success="已绑定夸克登录会话。", retry="夸克登录尚未确认。",
+            confirm_login,
+            notice=("请在百度官方页面登录，再回面板保存会话。" if baidu
+                    else "请在夸克官方页面扫码，再回面板绑定登录。"),
+            success="已保存百度登录会话。" if baidu else "已绑定夸克登录会话。",
+            retry=("尚未检测到百度登录，请完成登录后再点保存。" if baidu else "夸克登录尚未确认。"),
         ))
         try:
             while not task.done() and not stop_path.exists() and browser.is_connected():
@@ -114,8 +123,10 @@ async def run_collection(payload, stop_path):
 def main():
     payload = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
     stop_path = Path(sys.argv[3]) if len(sys.argv) > 3 else None
-    outcome = asyncio.run(run_quark(payload, stop_path) if "quark_account" in payload
-                          else run_collection(payload, stop_path))
+    if "quark_account" in payload or payload.get("baidu_login"):
+        outcome = asyncio.run(run_browser_login(payload, stop_path))
+    else:
+        outcome = asyncio.run(run_collection(payload, stop_path))
     Path(sys.argv[2]).write_text(
         json.dumps(outcome if stop_path else outcome["rows"], ensure_ascii=False, indent=2),
         encoding="utf-8",

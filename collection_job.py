@@ -21,7 +21,7 @@ class CollectionJob:
         self.stop_requested = threading.Event()
         self.resume_requested = threading.Event()
         self.awaiting_verification = False
-        self.interactive = "quark_account" in payload
+        self.interactive = "quark_account" in payload or bool(payload.get("baidu_login"))
         self.thread = threading.Thread(target=self._run, args=(payload,), daemon=True)
 
     def _read_logs(self, reader):
@@ -81,7 +81,7 @@ class CollectionJob:
                 elif self.stop_requested.is_set():
                     self.outcome = {"status": "stopped", "rows": []}
                 else:
-                    raise RuntimeError(f"采集进程退出（code={process.returncode}）")
+                    raise RuntimeError(f"后台进程退出（code={process.returncode}）")
         except Exception as exc:
             self.error = str(exc)
         finally:
@@ -89,15 +89,16 @@ class CollectionJob:
 
 
 class BrowserJobs:
-    """The collector and the Quark workspace share one remote display endpoint."""
+    """Collection and login jobs share one remote display endpoint."""
 
     def __init__(self):
         self.lock = threading.Lock()
         self.collection = None
         self.quark = None
+        self.baidu = None
 
     def busy(self):
-        return any(job and job.thread.is_alive() for job in (self.collection, self.quark))
+        return any(job and job.thread.is_alive() for job in (self.collection, self.quark, self.baidu))
 
 
 browser_jobs = BrowserJobs()

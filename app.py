@@ -24,6 +24,7 @@ from classifier import QuestionClassifier
 from resources import ResourceDB, Resource
 from crawler import Question, SOURCES
 from answerer import Answerer, AnswerLog
+from login_helper import STATE_PATH as LOGIN_STATE_PATH
 from resource_workflow import render_workflow, share_from_account
 from work_queue import answer_status, drive_accounts, question_key, record_requests, skipped_question_keys
 from collection_job import CollectionJob, browser_jobs
@@ -53,9 +54,6 @@ _init_session()
 
 res_db = ResourceDB()
 classifier = QuestionClassifier()
-
-LOGIN_STATE_PATH = Path("data/login_state.json")
-
 
 def _questions_from_rows(rows):
     out = []
@@ -110,6 +108,8 @@ with st.sidebar:
         else:
             if not settings.get("baidu_cookie"):
                 st.warning("⚠️ 未登录，答题会失败")
+        if os.environ.get("BROWSER_HANDOFF") == "1":
+            st.caption("手机登录入口在「自动答题」页。")
         if os.name == "nt":
             logged_in = LOGIN_STATE_PATH.exists()
             if st.button("🔄 重新登录百度" if logged_in else "🔑 手动登录百度",
@@ -525,12 +525,52 @@ with tab2:
 # ============================================================
 # Tab 3 —— 自动答题
 # ============================================================
+@st.fragment(run_every=1.0)
+def _render_baidu_login():
+    st.subheader("百度登录")
+    saved = LOGIN_STATE_PATH.exists()
+    if saved:
+        st.success("已保存百度登录会话。")
+
+    with browser_jobs.lock:
+        job = browser_jobs.baidu
+        running = job is not None and job.thread.is_alive()
+        if st.button("重新登录百度" if saved else "打开百度登录窗口", disabled=browser_jobs.busy()):
+            job = CollectionJob({"baidu_login": True})
+            browser_jobs.baidu = job
+            job.thread.start()
+            st.rerun()
+
+    if running:
+        stopping = job.stop_requested.is_set()
+        if job.awaiting_verification and not stopping:
+            viewer = "/browser-verification/vnc.html?autoconnect=true&resize=scale&path=browser-verification%2Fwebsockify"
+            st.markdown(f"[在新标签页打开百度登录窗口]({viewer})")
+            st.caption("在百度首页点「登录」，按页面提示完成后，回到此处保存会话。")
+            if st.button("确认并保存百度登录"):
+                job.resume_requested.set()
+        if st.button("关闭百度登录窗口", disabled=stopping):
+            job.stop_requested.set()
+        st.text(job.messages[-1]["msg"] if job.messages else "正在启动浏览器…")
+    elif job:
+        if job.outcome and job.outcome["status"] == "linked":
+            if st.session_state.get("seen_baidu_login") is not job:
+                st.session_state["seen_baidu_login"] = job
+                st.rerun(scope="app")
+        elif job.error:
+            st.warning("无法打开或保存百度登录，请重试。")
+        elif not job.stop_requested.is_set():
+            st.info("百度登录窗口已关闭。需要时可以重新打开。")
+
+
 def _render_answer_tab():
     st.header("自动答题")
     st.caption(
         "对已采集的资源需求问题，用资源库匹配生成答案，再用 Playwright 模拟浏览器提交。"
         "**当前仅支持百度知道**的自动答题；贴吧等其他平台暂未接入，需手动发帖。"
     )
+    if os.environ.get("BROWSER_HANDOFF") == "1":
+        _render_baidu_login()
 
     # 第一步：匹配
     st.subheader("资源匹配")
@@ -600,7 +640,7 @@ def _render_answer_tab():
         has_login = LOGIN_STATE_PATH.exists() or bool(settings.get("baidu_cookie"))
         can_answer = has_login and bool(pairs)
         if not has_login:
-            st.warning("请先在侧栏的「登录状态」下配置百度登录。")
+            st.warning("请先完成百度登录。")
 
         if st.button("🚀 开始自动答题", disabled=not can_answer or st.session_state["is_answering"],
                      type="primary", use_container_width=True):
