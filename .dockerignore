@@ -2,6 +2,10 @@
 !*.py
 !requirements.txt
 !nginx.conf
+!review_static/
+!review_static/*.html
+!review_static/*.css
+!review_static/*.js
 !data/
 data/*
 !data/*.example.json
