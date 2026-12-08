@@ -18,7 +18,8 @@ from quark_transfer import (
     QuarkError, QuarkShareUnavailable, preview_candidate, read_session, read_transfer_status, save_candidate,
 )
 from resource_workflow import (
-    _resource_keyword, _save_quark_share, _search_pansou, _search_variants, _share_provider, share_from_account,
+    PanSouError, _resource_keyword, _save_quark_share, _search_pansou, _search_variants, _share_provider,
+    share_from_account,
 )
 from resources import ResourceDB
 
@@ -137,8 +138,11 @@ def action():
             return update_review(body, get_question(body["id"]))
     except QuarkError as error:
         return jsonify(error=str(error)), 422
-    except httpx.HTTPError:
-        return jsonify(error="PanSou 暂时不可用，请稍后重试。"), 502
+    except PanSouError as error:
+        return jsonify(error=str(error)), 502
+    except httpx.HTTPError as error:
+        logger.warning("Review HTTP request failed (%s)", type(error).__name__)
+        return jsonify(error="搜索请求未完成，请稍后重试。"), 502
     except (OSError, sqlite3.Error, PlaywrightError, KeyError, TypeError, ValueError) as error:
         logger.warning("Review operation failed (%s)", type(error).__name__)
         return jsonify(error="暂时无法确认操作结果，请重试或到夸克根目录核对。"), 502

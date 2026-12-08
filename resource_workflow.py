@@ -1,5 +1,6 @@
 """Streamlit workflow for matching, saving and sharing one resource request."""
 
+import logging
 import os
 import re
 import sqlite3
@@ -24,6 +25,11 @@ PROVIDERS = {
     "baidu": ("百度网盘", "pan.baidu.com"),
 }
 PANSOU_API = "https://so.252035.xyz/api/search"
+logger = logging.getLogger(__name__)
+
+
+class PanSouError(ValueError):
+    """A search failure that can be shown to the operator."""
 
 
 def _parse_https(url):
@@ -71,23 +77,47 @@ def _share_identity(url):
 
 
 def _search_pansou(keyword, provider):
-    response = httpx.get(os.getenv("PANSOU_SEARCH_URL") or PANSOU_API,
-                         params={"kw": keyword, "cloud_types": provider, "res": "merge"},
-                         headers={"Accept": "application/json"},
-                         timeout=httpx.Timeout(35.0, connect=6.0))
-    response.raise_for_status()
-    payload = response.json()
+    for attempt in (1, 2):
+        try:
+            response = httpx.get(os.getenv("PANSOU_SEARCH_URL") or PANSOU_API,
+                                 params={"kw": keyword, "cloud_types": provider, "res": "merge"},
+                                 headers={"Accept": "application/json"},
+                                 timeout=httpx.Timeout(18.0, connect=6.0))
+            response.raise_for_status()
+            break
+        except httpx.TransportError as error:
+            logger.warning("PanSou transport error (attempt %s, %s)", attempt, type(error).__name__)
+            message = ("PanSou 搜索超时，请重试。" if isinstance(error, httpx.TimeoutException)
+                       else "服务器连接 PanSou 失败，请重试。")
+        except httpx.HTTPStatusError as error:
+            status = error.response.status_code
+            logger.warning("PanSou HTTP %s (attempt %s)", status, attempt)
+            if status == 429:
+                raise PanSouError("PanSou 请求过多，请稍后再搜。") from error
+            message = f"PanSou 返回 HTTP {status}，请稍后重试。"
+            if status not in (500, 502, 503, 504):
+                raise PanSouError(message) from error
+        if attempt == 2:
+            raise PanSouError(message)
+        time.sleep(0.5)
+
+    try:
+        payload = response.json()
+    except ValueError as error:
+        logger.warning("PanSou returned invalid JSON")
+        raise PanSouError("PanSou 返回的数据暂时无法读取。") from error
     if not isinstance(payload, dict) or payload.get("code") != 0:
-        raise ValueError("PanSou search failed")
+        logger.warning("PanSou returned an unsuccessful response")
+        raise PanSouError("PanSou 未能完成搜索，请稍后重试。")
     data = payload.get("data")
     groups = data.get("merged_by_type") if isinstance(data, dict) else None
     if groups is None and isinstance(data, dict) and data.get("total") == 0:
         return []
     if not isinstance(groups, dict):
-        raise ValueError("Invalid PanSou results")
+        raise PanSouError("PanSou 返回的数据暂时无法读取。")
     entries = groups.get(provider, [])
     if not isinstance(entries, list):
-        raise ValueError("Invalid PanSou provider results")
+        raise PanSouError("PanSou 返回的数据暂时无法读取。")
 
     results = []
     seen = set()
@@ -184,6 +214,9 @@ def _render_pansou(task, provider, label, account):
                         break
             st.session_state["pansou_results"] = (key, keyword, query, results)
             st.session_state.pop(f"{key}:result", None)
+        except PanSouError as error:
+            st.warning(str(error))
+            return
         except (httpx.HTTPError, ValueError):
             st.warning("PanSou 暂时无法返回结果。可以重试，或打开「备用搜索」。")
             return
@@ -271,7 +304,7 @@ def _render_quark_review(task, resources, account):
             with st.spinner("正在查找资源并验证夸克链接…"):
                 review = _prepare_quark_review(task, account)
             st.session_state["quark_review"] = (review_key, review)
-        except QuarkError as exc:
+        except (QuarkError, PanSouError) as exc:
             st.warning(str(exc))
         except (httpx.HTTPError, PlaywrightError, OSError, ValueError, KeyError, TypeError):
             st.warning("暂时无法准备审核，可以重试或打开手动处理。")
