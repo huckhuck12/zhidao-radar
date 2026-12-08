@@ -23,7 +23,9 @@ class QuarkError(RuntimeError):
 
 
 class QuarkRejected(QuarkError):
-    pass
+    def __init__(self, message, provider_message=""):
+        super().__init__(message)
+        self.provider_message = provider_message
 
 
 def read_session():
@@ -61,7 +63,8 @@ def _call(request, method, action, *, params=None, data=None):
         raise QuarkError(f"夸克请求失败（HTTP {response.status}）。")
     payload = response.json()
     if payload.get("code") != 0:
-        raise QuarkRejected(f"夸克拒绝了操作（代码 {payload.get('code', '未知')}）。请核对会话、链接和提取码。")
+        raise QuarkRejected(f"夸克拒绝了操作（代码 {payload.get('code', '未知')}）。请核对会话、链接和提取码。",
+                            str(payload.get("message") or ""))
     return payload
 
 
@@ -98,6 +101,39 @@ def save_candidate(url, password, account):
     password = password or parse_qs(urlsplit(url).query).get("pwd", [""])[0]
     with _account_request(account) as (request, identity):
         return _save_to_root(request, share_id, password, identity)
+
+
+def _share_token(request, share_id, password):
+    return _call(request, "POST", "share/sharepage/token",
+                 data={"pwd_id": share_id, "passcode": password})["data"]["stoken"]
+
+
+def _share_page(request, share_id, token, page):
+    return _call(request, "GET", "share/sharepage/detail", params={
+        "pwd_id": share_id, "stoken": token, "pdir_fid": "0", "_page": page,
+        "_size": 50, "_fetch_total": 1, "ver": "2",
+    })
+
+
+def preview_candidate(url, password, account):
+    share_id = _share_id(url)
+    password = password or parse_qs(urlsplit(url).query).get("pwd", [""])[0]
+    with _account_request(account) as (request, _):
+        try:
+            token = _share_token(request, share_id, password)
+            detail = _share_page(request, share_id, token, 1)
+        except QuarkRejected as exc:
+            message = exc.provider_message
+            if re.search(r"(提取码|访问码).*(错误|不正确|无效|不能为空)|(?:invalid|incorrect|wrong) passcode", message, re.I):
+                raise QuarkError("提取码不正确或缺失，请核对后再试。") from exc
+            if re.search(r"分享.*(失效|过期|取消|不存在)|share (?:expired|not found)", message, re.I):
+                raise QuarkError("夸克提示该分享已失效或不存在。") from exc
+            raise
+    files = detail["data"]["list"]
+    if not files:
+        raise QuarkError("分享根目录没有可预览的文件。")
+    names = [str(item.get("file_name") or "未命名项目") for item in files[:10]]
+    return names, len(files) > len(names) or int(detail.get("metadata", {}).get("_total") or 0) > len(names)
 
 
 def create_candidate_share(url, title, account):
@@ -175,14 +211,10 @@ def _save_to_root(request, share_id, password, identity):
         if previous and not task:
             raise QuarkError("上一笔请求的结果未知，请到夸克根目录核对。")
         if not task:
-            token = _call(request, "POST", "share/sharepage/token",
-                          data={"pwd_id": share_id, "passcode": password})["data"]["stoken"]
+            token = _share_token(request, share_id, password)
             files = []
             for page in range(1, 3):
-                detail = _call(request, "GET", "share/sharepage/detail", params={
-                    "pwd_id": share_id, "stoken": token, "pdir_fid": "0", "_page": page,
-                    "_size": 50, "_fetch_total": 1, "ver": "2",
-                })
+                detail = _share_page(request, share_id, token, page)
                 files.extend(detail["data"]["list"])
                 total = detail.get("metadata", {}).get("_total")
                 if total is not None and int(total) > 100:

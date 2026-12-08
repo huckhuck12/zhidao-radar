@@ -11,7 +11,7 @@ from streamlit.components.v1 import iframe
 
 import work_queue
 from collection_job import CollectionJob, browser_jobs
-from quark_transfer import QuarkError, create_candidate_share, read_session, save_candidate
+from quark_transfer import QuarkError, create_candidate_share, preview_candidate, read_session, save_candidate
 from playwright.sync_api import Error as PlaywrightError
 from resources import Resource, ResourceDB
 
@@ -106,30 +106,81 @@ def _search_pansou(keyword, provider):
     return results
 
 
-def _render_pansou(task, provider, label):
+def _resource_keyword(title):
+    names = [name.strip() for name in re.findall(r"《([^《》]+)》", title) if name.strip()]
+    if names:
+        return " ".join(names)
+    original = title.strip()
+    keyword = re.sub(r"^(?:求助|求问|请问|求分享|跪求|有没有|谁有|哪位有)[\s：:，,]*|^求[\s：:，,]+",
+                     "", original)
+    keyword = keyword.strip(" ，,：:？?！!。")
+    keyword = re.sub(r"(?:的|[\s，,]+)(?:夸克|百度)?(?:网盘)?(?:资源|链接|下载地址)(?:在哪里|在哪|吗)?$",
+                     "", keyword)
+    return keyword.strip() or original
+
+
+def _search_variants(keyword):
+    yield keyword
+    simpler = re.sub(r"[\s(（]*(?:[vV]\d+(?:\.\d+)*|20\d{2}年?版)[)）]?\s*$", "", keyword).strip()
+    if simpler and simpler != keyword:
+        yield simpler
+
+
+def _render_candidate_preview(url, password, account, key):
+    preview_key = (key, url, password, account)
+    if st.button("验证链接并预览文件", key=f"{key}:preview"):
+        st.session_state.pop("quark_preview", None)
+        try:
+            with st.spinner("正在读取夸克分享…"):
+                names, more = preview_candidate(url, password, account)
+            st.session_state["quark_preview"] = (preview_key, names, more)
+        except QuarkError as exc:
+            st.warning(str(exc))
+        except (PlaywrightError, OSError, ValueError, KeyError, TypeError):
+            st.warning("暂时无法验证夸克分享，请稍后重试。")
+    preview = st.session_state.get("quark_preview")
+    if preview and preview[0] == preview_key:
+        _, names, more = preview
+        st.success("链接可读取，以下是分享根目录。")
+        st.text("\n".join(names))
+        if more:
+            st.caption("仅显示前 10 项。")
+
+
+def _render_pansou(task, provider, label, account):
     url = task["url"]
     key = f"pansou:{url}:{provider}"
-    with st.form(key):
-        keyword = st.text_input("资源搜索关键词", value=task["title"][:200], max_chars=200,
-                                help="点击搜索时，当前关键词会发给 PanSou。")
-        search = st.form_submit_button(f"搜索{label}资源")
+    keyword = st.text_input("资源搜索关键词", value=_resource_keyword(task["title"])[:200],
+                            max_chars=200, key=f"{key}:keyword").strip()
+    search = st.button(f"用 PanSou 搜索{label}资源", key=f"{key}:search", disabled=not keyword)
+    if keyword:
+        host = PROVIDERS[provider][1]
+        site = f"{host}/s/" if provider == "quark" else host
+        site_query = f"site:{site} {keyword}"
+        baidu_query = urlencode({"wd": site_query})
+        bing_query = urlencode({"q": site_query})
+        st.markdown(f"[百度搜索](https://www.baidu.com/s?{baidu_query}) · "
+                    f"[Bing 搜索](https://www.bing.com/search?{bing_query}) · "
+                    "[打开盘搜搜](https://www.pansoso.com/)")
+        st.caption("盘搜搜以百度网盘为主。外部搜到的分享可粘贴到下方候选栏。")
     if search:
         st.session_state.pop("pansou_results", None)
-        if not keyword.strip():
-            st.warning("请输入资源名或关键词。")
-            return
         try:
             with st.spinner("正在搜索 PanSou…"):
-                results = _search_pansou(keyword.strip(), provider)
-            st.session_state["pansou_results"] = (key, results)
+                for query in _search_variants(keyword):
+                    results = _search_pansou(query, provider)
+                    if results:
+                        break
+            st.session_state["pansou_results"] = (key, keyword, query, results)
             st.session_state.pop(f"{key}:result", None)
         except (httpx.HTTPError, ValueError):
-            st.warning("PanSou 暂时无法返回结果。可以重试，或使用下方的手动搜索和填写入口。")
+            st.warning("PanSou 暂时无法返回结果。可以重试，或使用上方的外部搜索。")
             return
 
-    saved_key, results = st.session_state.get("pansou_results", (None, []))
-    if saved_key != key:
+    saved = st.session_state.get("pansou_results")
+    if not saved or saved[:2] != (key, keyword):
         return
+    _, _, query, results = saved
     if not results:
         st.info("没有搜到该网盘的候选链接，可以换个关键词。")
         return
@@ -137,8 +188,10 @@ def _render_pansou(task, provider, label):
     index = st.selectbox("PanSou 候选链接", range(len(results)), key=f"{key}:result",
                          format_func=lambda i: results[i]["title"])
     selected = results[index]
-    st.caption("分享有效性待核对。")
+    st.caption(f"实际搜索词：{query}")
     st.link_button("打开搜索结果", selected["url"])
+    if provider == "quark" and account:
+        _render_candidate_preview(selected["url"], selected["password"], account, key)
     if st.button("保存为候选", key=f"{key}:save"):
         if work_queue.record_candidate(url, provider, selected["url"], selected["password"]):
             st.rerun()
@@ -163,7 +216,7 @@ def _choose_resource(task, provider, resources, account):
             if work_queue.record_candidate(url, provider, matched.url, matched.password):
                 st.rerun()
 
-    _render_pansou(task, provider, label)
+    _render_pansou(task, provider, label, account)
 
     with st.form(f"candidate:{url}:{provider}"):
         candidate = st.text_input("候选资源链接", value=task["candidate"])
@@ -181,8 +234,6 @@ def _choose_resource(task, provider, resources, account):
         st.link_button("打开已保存的候选资源", task["candidate"])
         if task["candidate_password"]:
             st.code(task["candidate_password"], language="text")
-    search_query = urlencode({"wd": f"site:{host} {task['title']}"})
-    st.link_button(f"搜索{label}分享", f"https://www.baidu.com/s?{search_query}")
     st.link_button(f"打开{label}", f"https://{host}/")
     if not account:
         st.info(f"请先在上方指定{label}账号。")
@@ -190,6 +241,8 @@ def _choose_resource(task, provider, resources, account):
     if provider == "quark" and _share_provider(task["candidate"]) == "quark":
         session = read_session()
         linked = session.get("account") == account and bool(session.get("identity"))
+        if linked:
+            _render_candidate_preview(task["candidate"], task["candidate_password"], account, f"saved:{url}")
         with st.form(f"quark-save:{url}"):
             if linked:
                 st.text(f"转存位置：{account}（夸克昵称 {session['identity']['nickname']}）的根目录")
