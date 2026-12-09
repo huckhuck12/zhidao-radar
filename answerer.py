@@ -242,10 +242,14 @@ class Answerer:
                 re.compile(r"^(?:回答成功|回答已提交|回答提交成功|回答发布成功)[。！!\s]*$")
             ) if before_submit is not None else None
             if receipt is not None:
+                success_text = re.compile(r"^提交成功[。！!\s]*$")
                 editor_receipt = self._page.locator("#answer-editor .success-tip:visible").filter(
-                    has_text=re.compile(r"^提交成功[。！!\s]*$")
+                    has_text=success_text
                 )
-                receipt = receipt.locator("visible=true").or_(editor_receipt).first
+                dialog_receipt = self._page.locator(".visit-join-model-wrap .ui-dialog-titlebar").get_by_text(
+                    success_text
+                ).locator("visible=true")
+                receipt = receipt.locator("visible=true").or_(editor_receipt).or_(dialog_receipt).first
                 if receipt.is_visible():
                     return failed("existing_receipt")
             for btn_sel in selectors:
