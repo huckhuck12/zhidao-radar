@@ -50,6 +50,31 @@ ASK_KEYWORDS = [
     "哪位", "大神", "帮忙", "急需", "求发", "找一下",
 ]
 
+RESOURCE_TYPES = (
+    ("模板素材", ("模板", "素材", "图片包", "图集", "壁纸", "表情包")),
+    ("学习资料", ("真题", "题库", "试卷", "备考", "学习资料", "讲义", "课件", "教程", "课程", "网课")),
+    ("影视视频", ("电影", "电视剧", "动漫", "番剧", "综艺", "影视", "视频")),
+    ("电子书", ("电子书", "epub", "mobi")),
+    ("软件工具", ("软件", "安装包", "源码", "脚本")),
+    ("音频音乐", ("无损", "音乐", "歌曲", "mp3", "flac")),
+    ("游戏", ("游戏", "单机", "端游", "手游")),
+)
+RESOURCE_SPEC = re.compile(
+    r"(?<!\d)(?:19|20)\d{2}\s*(?:年|届|版)|"
+    r"(?<!\w)v\d+(?:\.\d+){0,3}(?![\d.])|"
+    r"原版|国语版|粤语版|完整版|无删减版|简体版|繁体版|"
+    r"(?<![a-z0-9])(?:PDF|EPUB|DOCX|XLSX|PPTX|MP4|MKV|FLAC|MP3|ZIP|RAR|7Z|1080P|4K)(?![a-z0-9])",
+    re.IGNORECASE,
+)
+EMAIL_INVITATION = re.compile(
+    r"(?:留下?|留个|贴出|发一下)\s*(?:你(?:的)?|各自的|自己的|个人的)?\s*(?:电子|QQ)?邮箱"
+    r"[^。！？；\n]{0,20}(?:发|发送|分享|领取)|"
+    r"(?:要|想要|需要|有需要)[^。！？；\n]{0,16}(?:留言|评论区|回帖|楼下)?留(?:下|个)?\s*(?:QQ)?邮箱|"
+    r"(?:楼下|评论区|回帖)\s*留(?:下|个)?\s*(?:QQ)?邮箱",
+    re.IGNORECASE,
+)
+EMAIL_ADDRESS = re.compile(r"[\w.+%-]+@(?:[\w-]+\.)+[a-z]{2,}", re.IGNORECASE | re.ASCII)
+
 
 class QuestionClassifier:
     def __init__(self, extra_keywords: list | None = None):
@@ -93,3 +118,17 @@ class QuestionClassifier:
             if p.search(text):
                 hits.append(kw)
         return hits
+
+    @staticmethod
+    def resource_type(title: str, content: str = "") -> str:
+        for text in (title, content):
+            normalized = text.casefold()
+            for label, keywords in RESOURCE_TYPES:
+                if any(keyword in normalized for keyword in keywords):
+                    return label
+        return "待分类"
+
+    @staticmethod
+    def resource_specs(title: str, content: str = "") -> list[str]:
+        matches = (" ".join(match.split()).upper() for match in RESOURCE_SPEC.findall(f"{title} {content}"))
+        return list(dict.fromkeys(matches))[:8]

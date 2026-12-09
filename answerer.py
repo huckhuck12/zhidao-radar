@@ -9,6 +9,7 @@ Playwright 自动答题器
 """
 
 import json
+import logging
 import re
 import time
 import threading
@@ -17,10 +18,12 @@ from dataclasses import dataclass, field
 from typing import Callable, Optional
 from urllib.parse import urlsplit
 
+from playwright.sync_api import Error as PlaywrightError
 from playwright.sync_api import sync_playwright, Page, BrowserContext, TimeoutError as PlaywrightTimeout
 
 
 ANSWERED_LOG_PATH = Path("data/answered.json")
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -194,6 +197,59 @@ class Answerer:
                 return editor
         return None
 
+    def _submit_with_receipt(self, button, receipt, qid: str) -> str:
+        requests = []
+        finished = []
+
+        def track(request):
+            url = urlsplit(request.url)
+            if (request.method != "POST" or url.scheme != "https" or url.netloc != "zhidao.baidu.com"
+                    or url.path.rstrip("/") != "/submit/ajax"):
+                return
+            try:
+                data = request.post_data_json
+            except (ValueError, PlaywrightError):
+                return
+            if isinstance(data, dict) and str(data.get("cm")) == "100009" and str(data.get("qid")) == qid:
+                requests.append(request)
+
+        def track_finished(request):
+            if request in requests:
+                finished.append(request)
+
+        page = self._page
+        page.on("request", track)
+        page.on("requestfinished", track_finished)
+        try:
+            try:
+                button.click(timeout=5000)
+                receipt.wait_for(state="visible", timeout=10000)
+                return ""
+            except PlaywrightTimeout:
+                if not requests:
+                    return self._page_blocker() or "submit_request_missing"
+                if len(requests) != 1 or len(finished) != 1:
+                    return "submit_response_missing"
+
+                response = finished[0].response()
+                if response is None:
+                    return "submit_response_missing"
+                logger.warning("Baidu answer response without page receipt qid=%s http=%s", qid, response.status)
+                if not response.ok:
+                    return "submit_http_error"
+                try:
+                    data = response.json()
+                except (ValueError, PlaywrightError):
+                    return "receipt"
+                code = str(data.get("errorNo", "")) if isinstance(data, dict) else ""
+                if not re.fullmatch(r"-?[0-9]{1,12}", code):
+                    return "receipt"
+                logger.warning("Baidu answer response code qid=%s error_no=%s", qid, code)
+                return "submit_acknowledged" if code == "0" else "submit_rejected"
+        finally:
+            page.remove_listener("request", track)
+            page.remove_listener("requestfinished", track_finished)
+
     # ------------------------------------------------------------------
     def answer(self, question_url: str, question_qid: str, answer_text: str, *, before_submit=None) -> AnswerLog:
         def failed(reason: str) -> AnswerLog:
@@ -267,7 +323,9 @@ class Answerer:
                                 continue
                             if not before_submit():
                                 return failed("question_changed")
-                            btn.click(timeout=5000)
+                            stage = "receipt"
+                            if reason := self._submit_with_receipt(btn, receipt, question_qid):
+                                return failed(reason)
                             submitted = True
                             break
                         btn.click()
@@ -281,10 +339,7 @@ class Answerer:
             if not submitted:
                 return failed(self._page_blocker() or "submit_unavailable")
 
-            stage = "receipt"
-            if receipt is not None:
-                receipt.wait_for(state="visible", timeout=10000)
-            else:
+            if receipt is None:
                 time.sleep(3)
 
             # 保存计数

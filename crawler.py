@@ -118,6 +118,9 @@ DETAIL_JS = r"""
   return {
     title: h1 ? (h1.innerText || '').trim() : '',
     body: body ? (body.innerText || '').trim() : '',
+    firstPost: source === 'tieba'
+      ? document.querySelector('#j_p_postlist .l_post')?.querySelector('.d_post_content')?.innerText?.trim() || ''
+      : '',
     meta: meta ? (meta.content || '').trim() : '',
     asked_at: askedAt,
     answer_count: answerCount
@@ -451,7 +454,7 @@ class Crawler:
         return unique
 
     # ------------------------------------------------------------------
-    async def enrich(self, qs: List[Question], concurrency: int = 3) -> List[Question]:
+    async def enrich(self, qs: List[Question], concurrency: int = 3, *, first_post_only: bool = False) -> List[Question]:
         """摘要为空的问题补抓详情页正文"""
         targets = [q for q in qs if not q.asked_at or not q.snippet or len(q.title) < 4
                    or (q.source == "zhidao" and q.answer_count is None)]
@@ -482,7 +485,9 @@ class Crawler:
                     if len(t) >= 4:
                         q.title = t
                     body = (data.get("body") or "").strip() or (data.get("meta") or "").strip()
-                    if body and not q.snippet:
+                    if first_post_only:
+                        q.snippet = " ".join((data.get("firstPost") or "").split())[:1000]
+                    elif body and not q.snippet:
                         q.snippet = " ".join(body.split())[:400]
                 except Exception as e:
                     done["fail"] += 1
@@ -511,6 +516,7 @@ async def collect_questions(
     sources: Optional[List[str]] = None,
     on_blocked=None,
     handoff=None,
+    first_post_only: bool = False,
 ) -> List[Question]:
     """一次性采集入口：开浏览器 → 检索 → 补详情 → 关浏览器"""
     async with Crawler(
@@ -521,8 +527,14 @@ async def collect_questions(
         handoff=handoff,
     ) as c:
         qs = await c.search(queries, max_per_query, interval, progress_cb, sources)
+        if first_post_only:
+            qs = [question for question in qs if question.source == "tieba" and question.qid.isascii()
+                  and question.qid.isdecimal()]
+            for question in qs:
+                question.url = f"https://tieba.baidu.com/p/{question.qid}"
+                question.snippet = ""
         if qs and not c.blocked_reason:
-            await c.enrich(qs)
+            await c.enrich(qs, first_post_only=first_post_only)
         if c.blocked_reason and on_blocked:
             on_blocked(c.blocked_reason)
         return qs

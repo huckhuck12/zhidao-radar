@@ -132,6 +132,7 @@ async def run_collection(payload, stop_path):
         sources=payload.get("sources"),
         on_blocked=mark_blocked,
         handoff=handoff,
+        first_post_only=payload.get("first_post_only", False),
     ))
 
     while stop_path and not task.done():

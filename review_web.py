@@ -18,7 +18,7 @@ from waitress import serve
 import work_queue
 import config
 from answerer import Answerer
-from classifier import QuestionClassifier
+from classifier import EMAIL_ADDRESS, EMAIL_INVITATION, QuestionClassifier
 from collection_job import CollectionJob
 from crawler import Question
 from login_helper import STATE_PATH as BAIDU_STATE_PATH
@@ -30,6 +30,8 @@ from resource_workflow import (
     share_from_account,
 )
 from resources import ResourceDB
+
+TIEBA_INVITATION_QUERIES = ["留邮箱发资料", "需要的留邮箱", "楼下留邮箱"]
 
 app = Flask(__name__, static_folder="review_static", static_url_path="/review/assets")
 app.config["MAX_CONTENT_LENGTH"] = 16 * 1024
@@ -90,6 +92,7 @@ def present_question(row):
     } else ""
     return {
         "id": row["url"], "original": original, "title": row["title"],
+        "source": row["source"], "resource_type": classifier.resource_type(row["title"], row["snippet"]),
         "asked_at": row["asked_at"], "answers": work_queue.answer_status(row["answer_count"]),
         "state": question_state(row), "draft_ready": bool(row["share_url"]),
         "preparation": row["preparation"], "preparation_message": row["preparation_message"] or "",
@@ -237,6 +240,7 @@ def detail():
     account = quark_account()
     summary = present_question(row)
     summary.update(snippet=row["snippet"], keyword=_resource_keyword(row["title"])[:200],
+                   resource_specs=classifier.resource_specs(row["title"], row["snippet"]),
                    quark_linked=bool(account), transfer="unrecorded", count=0)
     if account and row["preparation"] == "ready" and question_state(row) == "pending" and not row["share_url"]:
         prepared = json.loads(row["prepared_result"])
@@ -249,6 +253,8 @@ def detail():
     draft = answer_draft(row)
     if draft:
         summary.update(draft=draft, share_url=row["share_url"])
+        if _share_provider(row["share_url"]) == "quark":
+            summary["share_attribution"] = "夸克拉新活动归属待核对"
         if row["source"] == "zhidao" and work_queue.ZHIDAO_QUESTION.fullmatch(row["url"]):
             summary["baidu_login"] = bool(BAIDU_STATE_PATH.exists() or config.load().get("baidu_cookie"))
             summary["answer_unconfirmed"] = question_state(row) == "pending" and work_queue.answer_submission_started(row["url"])
@@ -371,22 +377,32 @@ def start_preparation():
         preparation_thread.start()
 
 
-def collect_for_review(job):
+def collect_for_review(job, tieba_invitations=False):
     job.thread.join()
     try:
         if job.error:
             collection_result.update(state="failed", message=job.error, count=0)
             return
         outcome = job.outcome or {}
-        questions = [
-            Question(url=row["url"], title=row["title"], snippet=row["snippet"], source=row["source"],
-                     asked_at=row["asked_at"], answer_count=row["answer_count"])
-            for row in outcome.get("rows", []) if classifier.is_resource_request(row["title"], row["snippet"])
-        ]
-        work_queue.record_requests(questions, prepare=True)
+        questions = []
+        for row in outcome.get("rows", []):
+            title, snippet = row["title"], row["snippet"]
+            if tieba_invitations:
+                if row["source"] != "tieba" or not (EMAIL_INVITATION.search(title) or EMAIL_INVITATION.search(snippet)):
+                    continue
+                title = EMAIL_ADDRESS.sub("[邮箱已隐藏]", title)
+                snippet = EMAIL_ADDRESS.sub("[邮箱已隐藏]", snippet)
+            elif not classifier.is_resource_request(title, snippet):
+                continue
+            questions.append(Question(url=row["url"], title=title, snippet=snippet, source=row["source"],
+                                      asked_at=row["asked_at"], answer_count=row["answer_count"]))
+        work_queue.record_requests(questions, prepare=not tieba_invitations)
+        message = outcome.get("reason") or ""
+        if tieba_invitations and outcome.get("status") == "completed":
+            message = f"采集完成，找到 {len(questions)} 篇邀请留邮箱领取资料的贴吧帖子。"
         collection_result.update(state=outcome.get("status", "failed"),
-                                 message=outcome.get("reason") or "", count=len(questions))
-        if questions:
+                                 message=message, count=len(questions))
+        if questions and not tieba_invitations:
             start_preparation()
     except (OSError, sqlite3.Error, KeyError, ValueError):
         logger.exception("Unable to save collected questions")
@@ -414,22 +430,25 @@ def collection_control():
     operation = body.get("action") if isinstance(body, dict) else None
     with collection_lock:
         active = collection_thread and collection_thread.is_alive()
-        if operation == "start":
+        if operation in {"start", "start_tieba_invitations"}:
             if active:
                 abort(409, "采集正在运行。")
             if any(active_login_job(job) for job in login_jobs.values()):
                 abort(409, "请先完成或关闭远程账号登录。")
             settings = config.load()
-            if not settings.get("search_queries"):
+            tieba_invitations = operation == "start_tieba_invitations"
+            queries = TIEBA_INVITATION_QUERIES if tieba_invitations else settings.get("search_queries")
+            if not queries:
                 abort(409, "请先在采集设置中填写搜索词。")
             job = CollectionJob({
-                "queries": settings["search_queries"], "sources": settings.get("sources", ["zhidao"]),
+                "queries": queries, "sources": ["tieba"] if tieba_invitations else settings.get("sources", ["zhidao"]),
+                "first_post_only": tieba_invitations,
                 "max_per_query": settings["max_questions_per_query"], "interval": settings["request_interval"],
                 "browser_dir": settings["playwright_browser_path"], "browser_handoff": os.getenv("BROWSER_HANDOFF") == "1",
             })
             collection_job = job
             job.thread.start()
-            collection_thread = Thread(target=collect_for_review, args=(job,), daemon=True)
+            collection_thread = Thread(target=collect_for_review, args=(job, tieba_invitations), daemon=True)
             collection_thread.start()
         elif operation == "stop" and active:
             collection_job.stop_requested.set()
@@ -533,8 +552,17 @@ def publish_answer(body, row):
     if work_queue.answer_submission_started(url):
         logger.warning("Baidu answer unconfirmed qid=%s reason=%s",
                        match[1], result.failure_reason or "record_answer")
-        return jsonify(error="百度没有返回可确认的回执。请打开原问题核对，确认发布后标记为已回答。",
-                       unconfirmed=True), 409
+        messages = {
+            "submit_request_missing": "工作台没有检测到百度发出这条回答的提交请求。",
+            "submit_response_missing": "检测到百度的提交请求，但未取得一份完整且唯一的响应。",
+            "submit_http_error": "百度提交接口返回了 HTTP 错误。",
+            "submit_rejected": "百度提交接口返回了错误码。",
+            "submit_acknowledged": "百度提交接口返回成功码，页面尚无可确认的发布回执。",
+            "login_required": "提交时百度要求重新登录。",
+            "verification_required": "提交时百度要求安全验证。",
+        }
+        message = messages.get(result.failure_reason, "百度没有返回可确认的发布回执。")
+        return jsonify(error=message + "请到原问题或「我的回答」核对。", unconfirmed=True), 409
     reason = result.failure_reason
     logger.warning("Baidu answer failed before submission qid=%s reason=%s", match[1], reason)
     if reason == "question_changed":

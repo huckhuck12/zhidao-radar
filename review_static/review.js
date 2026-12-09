@@ -3,7 +3,9 @@ const detail = document.querySelector("#detail");
 const workspace = document.querySelector(".workspace");
 const filters = [...document.querySelectorAll("[data-state]")];
 const labels = { pending: "待回答", ready: "待审核", skipped: "已跳过", answered: "已回答" };
+const sourceNames = { zhidao: "百度知道", tieba: "百度贴吧" };
 const startCollection = document.querySelector("#start-collection");
+const startTiebaInvitations = document.querySelector("#start-tieba-invitations");
 const stopCollection = document.querySelector("#stop-collection");
 const resumeCollection = document.querySelector("#resume-collection");
 const collectionMessage = document.querySelector("#collection-message");
@@ -68,6 +70,14 @@ async function api(path, body) {
   return data;
 }
 
+function questionMetadata(question) {
+  return [
+    sourceNames[question.source], question.resource_type,
+    question.asked_at || (question.source === "tieba" ? "发帖时间未知" : "提问时间未知"),
+    question.source !== "tieba" && question.answers,
+  ].filter(Boolean);
+}
+
 function renderQueue() {
   const shown = questions.filter(question => inFilter(question, filter));
   for (const tab of filters) {
@@ -78,7 +88,7 @@ function renderQueue() {
   queue.replaceChildren(...shown.map(question => {
     const item = make("li");
     const open = button(question.title, () => openQuestion(question.id));
-    const summary = [question.asked_at || "提问时间未知", question.answers];
+    const summary = questionMetadata(question);
     if (question.draft_ready && question.state === "pending") summary.push("已有草稿");
     else if (question.state === "pending" && question.preparation) {
       summary.push({ ready: "候选待审核", queued: "准备中", failed: "准备失败" }[question.preparation]);
@@ -114,6 +124,7 @@ async function refreshCollection() {
   const wasRunning = collectionRunning;
   collectionRunning = job.state === "running";
   startCollection.disabled = collectionRunning;
+  startTiebaInvitations.disabled = collectionRunning;
   stopCollection.hidden = !collectionRunning;
   stopCollection.disabled = Boolean(job.stopping);
   verification.hidden = !job.paused || job.stopping;
@@ -141,12 +152,14 @@ async function controlCollection(action) {
   if (collectionAction) return;
   collectionAction = true;
   startCollection.disabled = true;
+  startTiebaInvitations.disabled = true;
   try {
     await api("collection", { action });
     await refreshCollection();
   } catch (error) {
     collectionMessage.textContent = error.message;
     startCollection.disabled = collectionRunning;
+    startTiebaInvitations.disabled = collectionRunning;
   } finally {
     collectionAction = false;
   }
@@ -183,9 +196,12 @@ function renderQuestion(question) {
   const header = make("div", "", "detail-header");
   const title = make("h2", question.title);
   title.tabIndex = -1;
-  header.append(title, make("p", [question.asked_at || "提问时间未知", question.answers].join(" · "), "metadata"));
+  header.append(title, make("p", questionMetadata(question).join(" · "), "metadata"));
+  if (question.resource_specs?.length) {
+    header.append(make("p", "原帖提到的年份、版本或格式 · " + question.resource_specs.join("、"), "metadata"));
+  }
   if (question.snippet) header.append(make("p", question.snippet, "snippet"));
-  if (question.original) header.append(link("打开原问题", question.original));
+  if (question.original) header.append(link(question.source === "tieba" ? "打开原帖" : "打开原问题", question.original));
   detail.replaceChildren(button("返回列表", showQueue, "back"), header);
   const notice = make("p", "", "progress");
   notice.setAttribute("role", "status");
@@ -227,6 +243,7 @@ function renderQuestion(question) {
 
   if (question.draft) {
     card.append(make("h3", "回答草稿"), make("pre", question.draft), link("打开新分享", question.share_url));
+    if (question.share_attribution) card.append(make("p", question.share_attribution, "hint"));
     controls.prepend(button("复制草稿", async () => {
       try {
         await navigator.clipboard.writeText(question.draft);
@@ -395,6 +412,7 @@ for (const tab of filters) {
 }
 document.querySelector("#refresh").addEventListener("click", refreshQueue);
 startCollection.addEventListener("click", () => controlCollection("start"));
+startTiebaInvitations.addEventListener("click", () => controlCollection("start_tieba_invitations"));
 stopCollection.addEventListener("click", () => controlCollection("stop"));
 resumeCollection.addEventListener("click", () => controlCollection("resume"));
 refreshQueue().then(pollCollection);
