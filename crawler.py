@@ -380,8 +380,8 @@ class Crawler:
         progress_cb=None,
         sources: Optional[List[str]] = None,
     ) -> List[Question]:
-        """按关键词 × 来源检索并全局去重；无结果的组合会在冷却后再补搜一轮"""
-        sources = [s for s in (sources or ["zhidao"]) if s in SOURCES]
+        """按关键词和来源检索，冷却后补搜一次临时失败的组合。"""
+        sources = list(dict.fromkeys(s for s in (sources or ["zhidao"]) if s in SOURCES))
         if not sources:
             sources = ["zhidao"]
         self._log(
@@ -390,13 +390,14 @@ class Crawler:
         )
 
         all_qs: list[Question] = []
-        pending: list[tuple[str, str]] = [(q, s) for q in queries for s in sources]
+        unique_queries = dict.fromkeys(query.strip() for query in queries if query.strip())
+        pending: list[tuple[str, str]] = [(q, s) for q in unique_queries for s in sources]
         for pass_no in (1, 2):
             if not pending:
                 break
             if pass_no == 2:
                 self._log(
-                    f"补搜轮：{len(pending)} 个关键词/来源组合上一轮无结果，冷却 30s 后重试",
+                    f"补搜轮：{len(pending)} 个检索请求失败，冷却 30 秒后重试",
                     "info",
                 )
                 await asyncio.sleep(30)
@@ -423,7 +424,7 @@ class Crawler:
                 )
                 if status == "blocked":
                     break
-                if not res:
+                if status == "error":
                     retry.append((q, src))
                 await asyncio.sleep(interval + random.uniform(0, 1.5))
             if self.blocked_reason:
@@ -434,14 +435,13 @@ class Crawler:
         if pending:
             names = "、".join(f"{q}@{SOURCES[s]['name']}" for q, s in pending[:5])
             self._log(
-                f"{len(pending)} 个组合最终无结果：{names}"
-                "（建议换更通用的关键词或稍后再试）",
+                f"{len(pending)} 个检索请求重试后仍失败：{names}",
                 "warn",
             )
 
-        seen: dict[str, Question] = {}
+        seen: dict[tuple[str, str], Question] = {}
         for q in all_qs:
-            seen.setdefault(q.qid or q.url, q)
+            seen.setdefault((q.source, q.qid or q.url), q)
         unique = list(seen.values())
         self._log(
             f"去重完成：原始 {len(all_qs)} 条 → 唯一 {len(unique)} 条"

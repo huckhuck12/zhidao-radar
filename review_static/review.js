@@ -2,11 +2,20 @@ const queue = document.querySelector("#questions");
 const detail = document.querySelector("#detail");
 const workspace = document.querySelector(".workspace");
 const filters = [...document.querySelectorAll("[data-state]")];
-const labels = { pending: "待回答", skipped: "已跳过", answered: "已回答" };
+const labels = { pending: "待回答", ready: "待审核", skipped: "已跳过", answered: "已回答" };
+const startCollection = document.querySelector("#start-collection");
+const stopCollection = document.querySelector("#stop-collection");
+const resumeCollection = document.querySelector("#resume-collection");
+const collectionMessage = document.querySelector("#collection-message");
+const verification = document.querySelector("#collection-verification");
 let questions = [];
 let filter = "pending";
 let selection = null;
 let busy = false;
+let polling = false;
+let collectionAction = false;
+let collectionRunning = false;
+let detailPreparation = null;
 
 function make(tag, content, className) {
   const element = document.createElement(tag);
@@ -51,15 +60,19 @@ async function api(path, body) {
   } : {};
   const response = await fetch("/review/api/" + path, options);
   const data = await response.json().catch(() => ({}));
-  if (!response.ok) throw new Error(data.error || "请求失败，请稍后重试。");
+  if (!response.ok) {
+    const error = new Error(data.error || "请求失败，请稍后重试。");
+    error.unconfirmed = data.unconfirmed === true;
+    throw error;
+  }
   return data;
 }
 
 function renderQueue() {
-  const shown = questions.filter(question => question.state === filter);
+  const shown = questions.filter(question => inFilter(question, filter));
   for (const tab of filters) {
     tab.setAttribute("aria-pressed", String(tab.dataset.state === filter));
-    tab.querySelector("span").textContent = questions.filter(q => q.state === tab.dataset.state).length;
+    tab.querySelector("span").textContent = questions.filter(q => inFilter(q, tab.dataset.state)).length;
   }
   document.querySelector("#queue-message").textContent = shown.length ? "" : "暂无" + labels[filter] + "的问题。";
   queue.replaceChildren(...shown.map(question => {
@@ -67,6 +80,9 @@ function renderQueue() {
     const open = button(question.title, () => openQuestion(question.id));
     const summary = [question.asked_at || "提问时间未知", question.answers];
     if (question.draft_ready && question.state === "pending") summary.push("已有草稿");
+    else if (question.state === "pending" && question.preparation) {
+      summary.push({ ready: "候选待审核", queued: "准备中", failed: "准备失败" }[question.preparation]);
+    }
     open.append(make("small", summary.join(" · ")));
     if (question.id === selection) open.setAttribute("aria-current", "true");
     item.append(open);
@@ -74,18 +90,72 @@ function renderQueue() {
   }));
 }
 
+function inFilter(question, state) {
+  return state === "ready"
+    ? question.state === "pending" && !question.draft_ready && question.preparation === "ready"
+    : question.state === state;
+}
+
 async function refreshQueue() {
   try {
     questions = (await api("questions")).questions;
     renderQueue();
+    const selected = questions.find(question => question.id === selection);
+    if (!busy && selected && detailPreparation === "queued" && selected.preparation !== "queued") {
+      await openQuestion(selection, false);
+    }
   } catch (error) {
     document.querySelector("#queue-message").textContent = error.message;
+  }
+}
+
+async function refreshCollection() {
+  const job = await api("collection");
+  const wasRunning = collectionRunning;
+  collectionRunning = job.state === "running";
+  startCollection.disabled = collectionRunning;
+  stopCollection.hidden = !collectionRunning;
+  stopCollection.disabled = Boolean(job.stopping);
+  verification.hidden = !job.paused || job.stopping;
+  collectionMessage.textContent = job.message || (job.state === "completed"
+    ? `采集完成，识别出 ${job.count} 道求资源问题。`
+    : job.state === "stopped" ? "采集已停止。" : "");
+  if (wasRunning || collectionRunning || questions.some(q => q.preparation === "queued")) {
+    await refreshQueue();
+  }
+}
+
+async function pollCollection() {
+  if (polling || collectionAction) return;
+  polling = true;
+  try {
+    await refreshCollection();
+  } catch (error) {
+    collectionMessage.textContent = error.message;
+  } finally {
+    polling = false;
+  }
+}
+
+async function controlCollection(action) {
+  if (collectionAction) return;
+  collectionAction = true;
+  startCollection.disabled = true;
+  try {
+    await api("collection", { action });
+    await refreshCollection();
+  } catch (error) {
+    collectionMessage.textContent = error.message;
+    startCollection.disabled = collectionRunning;
+  } finally {
+    collectionAction = false;
   }
 }
 
 function showQueue() {
   if (busy) return;
   selection = null;
+  detailPreparation = null;
   workspace.classList.remove("detail-open");
   detail.replaceChildren(make("p", "从队列选择一道问题。", "empty"));
   renderQueue();
@@ -94,6 +164,7 @@ function showQueue() {
 async function openQuestion(id, focus = true) {
   if (busy) return;
   selection = id;
+  detailPreparation = null;
   workspace.classList.add("detail-open");
   renderQueue();
   detail.replaceChildren(button("返回列表", showQueue, "back"), make("p", "正在加载问题…", "hint"));
@@ -108,6 +179,7 @@ async function openQuestion(id, focus = true) {
 }
 
 function renderQuestion(question) {
+  detailPreparation = question.preparation;
   const header = make("div", "", "detail-header");
   const title = make("h2", question.title);
   title.tabIndex = -1;
@@ -124,14 +196,14 @@ function renderQuestion(question) {
   async function perform(operation, message, onError) {
     if (busy) return;
     busy = true;
-    const buttons = [...document.querySelectorAll("main button")];
+    const buttons = [...detail.querySelectorAll("button:not(:disabled)")];
     buttons.forEach(item => { item.disabled = true; });
     notice.classList.remove("error");
     notice.textContent = message;
     try {
       await operation();
     } catch (error) {
-      if (onError) await onError();
+      if (onError) await onError(error);
       notice.classList.add("error");
       notice.textContent = error.message;
     } finally {
@@ -164,8 +236,35 @@ function renderQuestion(question) {
       }
     }, "primary"));
     if (question.state === "pending") {
+      function showUnconfirmed() {
+        controls.append(button("已核对未发布，允许重试", () => perform(async () => {
+          await act("clear_unconfirmed_answer");
+          busy = false;
+          await openQuestion(question.id, false);
+        }, "正在更新提交状态…")));
+      }
+      if (question.answer_unconfirmed) {
+        notice.textContent = "已有一笔提交等待核对。请打开原问题确认发布结果。";
+        showUnconfirmed();
+      } else if (question.baidu_login) {
+        const publish = button("确认并发布到百度知道", () => perform(async () => {
+          await act("publish_answer", { draft: question.draft });
+          busy = false;
+          await openQuestion(question.id, false);
+          await refreshQueue();
+        }, "正在提交并等待百度确认…", error => {
+          if (error.unconfirmed) {
+            publish.remove();
+            showUnconfirmed();
+          }
+        }), "primary");
+        controls.prepend(publish);
+      } else if (question.baidu_login === false) {
+        controls.append(link("登录百度", "/panel/?section=answer", false));
+      }
       controls.append(button("标记为已回答", () => move("answered")));
     }
+    if (question.state === "answered") notice.textContent = "已回答。";
   } else if (question.state === "pending") {
     card.append(make("h3", "夸克资源审核"));
     if (question.quark_linked) renderReview();
@@ -259,12 +358,31 @@ function renderQuestion(question) {
       }
     }
 
-    card.append(status, searchFields);
+    card.append(status);
+    if (question.preparation === "queued") {
+      card.append(make("p", "正在后台查找并验证候选。", "hint"));
+    } else if (question.preparation_message) {
+      card.append(make("p", question.preparation_message, "hint"));
+    }
+    if (question.preparation && question.preparation !== "queued" && !question.prepared) {
+      card.append(button("重新准备候选", () => perform(async () => {
+        await act("prepare");
+        busy = false;
+        await openQuestion(question.id, false);
+        await refreshQueue();
+      }, "正在加入准备队列…")));
+    }
+    card.append(searchFields);
     if (question.candidate) {
       searchFields.append(button("预览已保存候选", () => preview({ existing: true })));
     }
     card.append(candidateCard, manual);
     showTransferStatus();
+    if (question.prepared) {
+      searched.push(question.prepared.url);
+      currentKeyword = keyword.input.value.trim();
+      showCandidate(question.prepared);
+    }
   }
 }
 
@@ -276,4 +394,8 @@ for (const tab of filters) {
   });
 }
 document.querySelector("#refresh").addEventListener("click", refreshQueue);
-refreshQueue();
+startCollection.addEventListener("click", () => controlCollection("start"));
+stopCollection.addEventListener("click", () => controlCollection("stop"));
+resumeCollection.addEventListener("click", () => controlCollection("resume"));
+refreshQueue().then(pollCollection);
+window.setInterval(pollCollection, 3000);

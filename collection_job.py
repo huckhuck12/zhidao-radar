@@ -47,7 +47,8 @@ class CollectionJob:
                 command = [sys.executable, str(Path(__file__).with_name("collect_cli.py")),
                            str(request), str(result), str(stop_file)]
                 if payload.get("browser_handoff") or self.interactive:
-                    command = ["xvfb-run", "-a", "-s", "-screen 0 1024x768x24 -nolisten tcp", *command]
+                    command = ["flock", "-n", "-E", "75", "/tmp/zhidao-remote-browser.lock",
+                               "xvfb-run", "-a", "-s", "-screen 0 1024x768x24 -nolisten tcp", *command]
                 with output.open("w", encoding="utf-8") as writer, output.open(encoding="utf-8", errors="replace") as reader:
                     with subprocess.Popen(
                         command,
@@ -92,6 +93,8 @@ class CollectionJob:
                     self.outcome = json.loads(result.read_text(encoding="utf-8"))
                 elif self.stop_requested.is_set():
                     self.outcome = {"status": "stopped", "rows": []}
+                elif process.returncode == 75:
+                    raise RuntimeError("远程浏览器正在被原面板的采集或登录任务使用。")
                 else:
                     raise RuntimeError(f"后台进程退出（code={process.returncode}）")
         except Exception as exc:

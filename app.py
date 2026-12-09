@@ -365,7 +365,7 @@ def render_collection_controls(settings):
 
 st.title("百度知道答题助手")
 labels = ["处理问题", "采集", "资源库", "自动答题", "记录"]
-entry = {"collection": "采集", "library": "资源库"}.get(st.query_params.get("section"))
+entry = {"collection": "采集", "library": "资源库", "answer": "自动答题"}.get(st.query_params.get("section"))
 if entry:
     labels.remove(entry)
     labels.insert(0, entry)

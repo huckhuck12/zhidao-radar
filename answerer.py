@@ -9,6 +9,7 @@ Playwright 自动答题器
 """
 
 import json
+import re
 import time
 import threading
 from pathlib import Path
@@ -154,7 +155,7 @@ class Answerer:
         self.log_cb("浏览器已关闭")
 
     # ------------------------------------------------------------------
-    def answer(self, question_url: str, question_qid: str, answer_text: str) -> AnswerLog:
+    def answer(self, question_url: str, question_qid: str, answer_text: str, *, before_submit=None) -> AnswerLog:
         with self._lock:
             count = self._answered.get(question_qid, 0)
             if count >= self.max_per_question:
@@ -211,26 +212,44 @@ class Answerer:
 
             # 提交
             submitted = False
-            for btn_sel in [
+            selectors = [
                 "button.answer-submit-btn",
                 "button:has-text('提交回答')",
                 "a:has-text('提交回答')",
-                "button:has-text('发布')",
-            ]:
+            ]
+            if before_submit is None:
+                selectors.append("button:has-text('发布')")
+            receipt = self._page.get_by_text(
+                re.compile(r"^(?:回答成功|回答已提交|回答提交成功|回答发布成功)[。！!\s]*$")
+            ) if before_submit is not None else None
+            if receipt is not None and any(item.is_visible() for item in receipt.all()):
+                return AnswerLog(question_qid, question_url, answer_text, False)
+            for btn_sel in selectors:
                 try:
                     btn = self._page.query_selector(btn_sel)
                     if btn and btn.is_visible():
+                        if before_submit is not None:
+                            if not before_submit():
+                                return AnswerLog(question_qid, question_url, answer_text, False)
+                            btn.click(timeout=5000)
+                            submitted = True
+                            break
                         btn.click()
                         submitted = True
                         break
                 except Exception:
+                    if before_submit is not None:
+                        raise
                     continue
 
             if not submitted:
                 self.log_cb("[fail] 未找到提交按钮")
                 return AnswerLog(question_qid, question_url, answer_text, False)
 
-            time.sleep(3)
+            if receipt is not None:
+                receipt.first.wait_for(state="visible", timeout=10000)
+            else:
+                time.sleep(3)
 
             # 保存计数
             with self._lock:

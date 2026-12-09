@@ -24,8 +24,21 @@
         <h1 id="queue-title">问题队列</h1>
         <button id="refresh" class="plain" type="button">刷新</button>
       </div>
+      <div class="collection">
+        <div class="actions">
+          <button id="start-collection" class="primary" type="button">开始采集</button>
+          <button id="stop-collection" type="button" hidden>停止采集</button>
+          <a href="/panel/?section=collection">采集设置</a>
+        </div>
+        <p id="collection-message" class="hint" role="status"></p>
+        <div id="collection-verification" class="actions" hidden>
+          <a href="/browser-verification/vnc.html?autoconnect=true&amp;resize=scale&amp;path=browser-verification%2Fwebsockify" target="_blank" rel="noopener">打开验证窗口</a>
+          <button id="resume-collection" type="button">验证完成，继续采集</button>
+        </div>
+      </div>
       <div class="filters" aria-label="问题状态">
         <button type="button" data-state="pending" aria-pressed="true">待回答 <span>0</span></button>
+        <button type="button" data-state="ready" aria-pressed="false">待审核 <span>0</span></button>
         <button type="button" data-state="skipped" aria-pressed="false">已跳过 <span>0</span></button>
         <button type="button" data-state="answered" aria-pressed="false">已回答 <span>0</span></button>
       </div>
