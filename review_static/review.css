@@ -106,7 +106,18 @@ summary { color: var(--accent); cursor: pointer; padding-block: 8px; }
 pre { background: var(--soft); padding: 12px; border-radius: 8px; white-space: pre-wrap; overflow-wrap: anywhere; }
 .back { display: none; }
 [hidden] { display: none !important; }
+.account-page { max-width: 1150px; margin: auto; padding: 26px 24px; }
+.account-page > h1 { font-size: 28px; margin-bottom: 16px; }
+.account-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 20px; align-items: start; }
+.account { min-width: 0; min-height: auto; scroll-margin-top: 16px; }
+.account:target { outline: 2px solid #8bab95; }
+.account h2 { font-size: 23px; margin-bottom: 6px; }
+.account-state { margin-top: 12px; font-weight: 700; overflow-wrap: anywhere; }
+.account-qr { display: grid; justify-items: start; gap: 8px; margin-top: 14px; }
+.account-qr img { object-fit: contain; max-width: 100%; height: auto; }
 @media (max-width: 700px) {
+  .account-page { padding: 16px 12px; }
+  .account-grid { grid-template-columns: 1fr; gap: 12px; }
   .header-inner { padding: 10px 14px; flex-wrap: wrap; }
   .brand { font-size: 18px; }
   nav { gap: 2px 14px; }

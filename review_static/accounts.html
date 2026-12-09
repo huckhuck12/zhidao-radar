@@ -1,0 +1,62 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>账号 · 审核工作台</title>
+  <link href="/review/assets/review.css" rel="stylesheet">
+  <script src="/review/assets/accounts.js" defer></script>
+</head>
+<body>
+  <header class="masthead">
+    <div class="header-inner">
+      <a class="brand" href="/review/"><span class="brand-mark" aria-hidden="true">✓</span>审核工作台</a>
+      <nav aria-label="工作台导航">
+        <a href="/review/">问题队列</a>
+        <a href="/review/accounts/" aria-current="page">账号</a>
+      </nav>
+    </div>
+  </header>
+  <main class="account-page">
+    <h1>账号</h1>
+    <p id="accounts-notice" class="progress" role="status"></p>
+    <div class="account-grid">
+      <section id="quark" class="detail account" aria-labelledby="quark-title">
+        <h2 id="quark-title">夸克网盘</h2>
+        <p class="hint">用于验证链接、转存文件和生成分享。</p>
+        <p data-saved class="account-state"></p>
+        <form id="quark-alias" class="fields">
+          <div class="field">
+            <label for="alias">账号标识</label>
+            <input id="alias" maxlength="100" required placeholder="昵称或便于辨认的备注">
+          </div>
+          <button type="submit">保存标识</button>
+        </form>
+        <div data-controls></div>
+      </section>
+      <section id="baidu" class="detail account" aria-labelledby="baidu-title">
+        <h2 id="baidu-title">百度知道</h2>
+        <p class="hint">用于提交你确认过的回答。</p>
+        <p data-saved class="account-state"></p>
+        <div data-controls></div>
+      </section>
+    </div>
+  </main>
+  <template id="account-controls">
+    <div class="actions">
+      <button class="primary" type="button" data-action="start" disabled>开始登录</button>
+      <button type="button" data-action="stop" hidden>关闭登录窗口</button>
+    </div>
+    <div class="actions" data-window hidden>
+      <a href="/browser-verification/vnc.html?autoconnect=true&amp;resize=scale&amp;path=browser-verification%2Fwebsockify" target="_blank" rel="noopener noreferrer">打开官方登录窗口</a>
+      <button type="button" data-action="qr">获取二维码</button>
+      <button type="button" data-action="confirm">确认已登录</button>
+    </div>
+    <div class="account-qr" data-qr hidden>
+      <img alt="登录二维码" width="200" height="200">
+      <a download="登录二维码.png">下载二维码</a>
+    </div>
+    <p data-message class="progress" role="status"></p>
+  </template>
+</body>
+</html>

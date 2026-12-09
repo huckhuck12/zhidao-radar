@@ -260,7 +260,7 @@ function renderQuestion(question) {
         }), "primary");
         controls.prepend(publish);
       } else if (question.baidu_login === false) {
-        controls.append(link("登录百度", "/panel/?section=answer", false));
+        controls.append(link("登录百度", "/review/accounts/#baidu", false));
       }
       controls.append(button("标记为已回答", () => move("answered")));
     }
@@ -268,7 +268,7 @@ function renderQuestion(question) {
   } else if (question.state === "pending") {
     card.append(make("h3", "夸克资源审核"));
     if (question.quark_linked) renderReview();
-    else card.append(link("绑定夸克账号", "/panel/", false));
+    else card.append(link("绑定夸克账号", "/review/accounts/#quark", false));
   } else {
     card.append(make("p", labels[question.state], "hint"));
   }

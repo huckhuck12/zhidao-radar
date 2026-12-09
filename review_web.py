@@ -5,11 +5,12 @@ import logging
 import os
 import secrets
 import sqlite3
+import time
 from threading import Lock, Thread
 from urllib.parse import urlsplit
 
 import httpx
-from flask import Flask, abort, jsonify, request, send_from_directory
+from flask import Flask, Response, abort, jsonify, request, send_from_directory
 from itsdangerous import BadSignature, URLSafeTimedSerializer
 from playwright.sync_api import Error as PlaywrightError
 from waitress import serve
@@ -40,6 +41,7 @@ collection_job = None
 collection_thread = None
 preparation_thread = None
 collection_result = {}
+login_jobs = {}
 classifier = QuestionClassifier()
 
 
@@ -120,6 +122,107 @@ def home():
 @app.get("/review/health")
 def health():
     return "ok"
+
+
+@app.get("/review/accounts/")
+def accounts_page():
+    return send_from_directory(app.static_folder, "accounts.html")
+
+
+def active_login_job(job):
+    return bool(job and job.thread.is_alive())
+
+
+def fresh_login_qr(job):
+    qr = job.login_qr
+    if qr and not job.qr_requested.is_set() and time.monotonic() - qr[0] < 45:
+        return qr
+    return None
+
+
+@app.get("/review/api/accounts")
+def accounts_status():
+    with collection_lock:
+        alias = work_queue.drive_accounts().get("quark", "")
+        session = read_session()
+        identity = session.get("identity") or {}
+        nickname = identity.get("nickname") if alias and session.get("account") == alias else None
+        statuses = {
+            "quark": {"alias": alias, "saved": bool(nickname), "nickname": nickname},
+            "baidu": {"saved": BAIDU_STATE_PATH.exists(), "cookie_configured": bool(config.load().get("baidu_cookie"))},
+        }
+        for provider, status in statuses.items():
+            job = login_jobs.get(provider)
+            running = active_login_job(job)
+            status["running"] = running
+            if running:
+                status["stopping"] = job.stop_requested.is_set()
+                status["ready"] = job.awaiting_verification and not status["stopping"]
+                messages = job.messages.copy()
+                status["message"] = messages[-1]["msg"] if messages else "正在启动登录窗口…"
+                qr = fresh_login_qr(job) if status["ready"] else None
+                status["qr"] = str(qr[0]) if qr else None
+            elif job and job.error:
+                status["message"] = job.error
+            elif job and (job.outcome or {}).get("status") == "linked":
+                status["message"] = "登录已保存。"
+        return jsonify(providers=statuses, available=os.getenv("BROWSER_HANDOFF") == "1",
+                       busy=any(active_login_job(job) for job in login_jobs.values()) or active_login_job(collection_job))
+
+
+@app.get("/review/api/accounts/<provider>/qr")
+def account_qr(provider):
+    with collection_lock:
+        job = login_jobs.get(provider)
+        if not active_login_job(job) or not job.awaiting_verification or job.stop_requested.is_set():
+            abort(404, "登录二维码已失效。")
+        qr = fresh_login_qr(job)
+        if not qr:
+            abort(404, "登录二维码尚未生成或已失效。")
+        return Response(qr[1], mimetype="image/png")
+
+
+@app.post("/review/api/accounts/<provider>")
+def account_control(provider):
+    if provider not in {"baidu", "quark"}:
+        abort(404, "账号服务不存在。")
+    if not request.is_json or request.headers.get("X-Review-Request") != "1":
+        abort(403, "此操作须从审核工作台发起。")
+    body = request.get_json()
+    operation = body.get("action") if isinstance(body, dict) else None
+    with collection_lock:
+        job = login_jobs.get(provider)
+        running = active_login_job(job)
+        if operation == "save_alias" and provider == "quark":
+            alias = body.get("alias")
+            if not isinstance(alias, str) or not alias.strip() or len(alias.strip()) > 100:
+                abort(400, "请输入 1 到 100 个字符的夸克账号标识。")
+            if running:
+                abort(409, "请先关闭夸克登录窗口。")
+            work_queue.set_drive_account("quark", alias.strip())
+            login_jobs.pop("quark", None)
+        elif operation == "start":
+            if os.getenv("BROWSER_HANDOFF") != "1":
+                abort(409, "此环境未启用远程登录。")
+            if active_login_job(collection_job) or any(active_login_job(item) for item in login_jobs.values()):
+                abort(409, "采集或登录正在使用远程浏览器。")
+            if provider == "quark":
+                alias = work_queue.drive_accounts().get("quark")
+                if not alias:
+                    abort(409, "请先保存夸克账号标识。")
+                payload = {"quark_account": alias}
+            else:
+                payload = {"baidu_login": True}
+            job = CollectionJob(payload)
+            login_jobs[provider] = job
+            job.thread.start()
+        elif operation == "stop" and running:
+            job.stop_requested.set()
+        elif operation in ("confirm", "qr") and running and job.awaiting_verification and not job.stop_requested.is_set():
+            (job.resume_requested if operation == "confirm" else job.qr_requested).set()
+        else:
+            abort(409, "登录窗口状态已变化，请刷新。")
+    return jsonify(ok=True)
 
 
 @app.get("/review/api/questions")
@@ -314,6 +417,8 @@ def collection_control():
         if operation == "start":
             if active:
                 abort(409, "采集正在运行。")
+            if any(active_login_job(job) for job in login_jobs.values()):
+                abort(409, "请先完成或关闭远程账号登录。")
             settings = config.load()
             if not settings.get("search_queries"):
                 abort(409, "请先在采集设置中填写搜索词。")
