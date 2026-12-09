@@ -17,7 +17,7 @@ from dataclasses import dataclass, field
 from typing import Callable, Optional
 from urllib.parse import urlsplit
 
-from playwright.sync_api import sync_playwright, Page, BrowserContext
+from playwright.sync_api import sync_playwright, Page, BrowserContext, TimeoutError as PlaywrightTimeout
 
 
 ANSWERED_LOG_PATH = Path("data/answered.json")
@@ -165,6 +165,35 @@ class Answerer:
             return "verification_required" if "verify" in location.path else "login_required"
         return ""
 
+    def _find_answer_editor(self):
+        page = self._page
+        editor_iframe = "#answer-editor iframe[id$='_iframe']"
+        answer_bar = page.locator("#answer-bar")
+        iframe_editor = page.frame_locator(editor_iframe).locator("body[contenteditable='true']")
+        if answer_bar.is_visible() or page.locator(editor_iframe).is_visible():
+            if not page.locator(editor_iframe).is_visible():
+                answer_bar.click(timeout=5000)
+            try:
+                iframe_editor.wait_for(state="visible", timeout=8000)
+            except PlaywrightTimeout:
+                return None
+            return iframe_editor
+
+        entry = page.get_by_text("我要回答", exact=True).locator("visible=true").first
+        if entry.is_visible():
+            entry.click(timeout=5000)
+            time.sleep(1)
+        for selector in (
+            "div.ask-edit-area textarea",
+            "div.editor-content[contenteditable='true']",
+            "div[contenteditable='true']",
+            "textarea:not(.accusation-content)",
+        ):
+            editor = page.locator(f"{selector}:visible").first
+            if editor.is_visible():
+                return editor
+        return None
+
     # ------------------------------------------------------------------
     def answer(self, question_url: str, question_qid: str, answer_text: str, *, before_submit=None) -> AnswerLog:
         def failed(reason: str) -> AnswerLog:
@@ -189,53 +218,20 @@ class Answerer:
             if response is not None and response.status >= 400:
                 return failed("open_question")
 
-            # 点「我要回答」或类似按钮
-            for btn_sel in [
-                "text=我要回答",
-                "a:has-text('我要回答')",
-                "button:has-text('我要回答')",
-            ]:
-                try:
-                    el = self._page.query_selector(btn_sel)
-                    if el and el.is_visible():
-                        el.click()
-                        time.sleep(1)
-                        break
-                except Exception:
-                    continue
-
+            stage = "answer_editor"
+            textarea = self._find_answer_editor()
             if blocker := self._page_blocker():
                 return failed(blocker)
-
-            # 找输入框
-            stage = "answer_editor"
-            textarea = None
-            for sel in [
-                "div.ask-edit-area textarea",
-                "div.editor-content",
-                "div[contenteditable='true']",
-                "textarea",
-            ]:
-                try:
-                    el = self._page.query_selector(sel)
-                    if el and el.is_visible():
-                        textarea = el
-                        break
-                except Exception:
-                    continue
-
             if textarea is None:
                 return failed("editor_missing")
 
-            textarea.click()
-            time.sleep(0.5)
-            textarea.fill(answer_text)
-            time.sleep(0.8)
+            textarea.fill(answer_text, timeout=5000)
 
             # 提交
             stage = "submit_button"
             submitted = False
             selectors = [
+                "#answer-editor a.new-editor-deliver-btn",
                 "button.answer-submit-btn",
                 "button:has-text('提交回答')",
                 "a:has-text('提交回答')",
@@ -245,8 +241,13 @@ class Answerer:
             receipt = self._page.get_by_text(
                 re.compile(r"^(?:回答成功|回答已提交|回答提交成功|回答发布成功)[。！!\s]*$")
             ) if before_submit is not None else None
-            if receipt is not None and any(item.is_visible() for item in receipt.all()):
-                return failed("existing_receipt")
+            if receipt is not None:
+                editor_receipt = self._page.locator("#answer-editor .success-tip:visible").filter(
+                    has_text=re.compile(r"^提交成功[。！!\s]*$")
+                )
+                receipt = receipt.locator("visible=true").or_(editor_receipt).first
+                if receipt.is_visible():
+                    return failed("existing_receipt")
             for btn_sel in selectors:
                 try:
                     btn = self._page.query_selector(btn_sel)
@@ -272,7 +273,7 @@ class Answerer:
 
             stage = "receipt"
             if receipt is not None:
-                receipt.first.wait_for(state="visible", timeout=10000)
+                receipt.wait_for(state="visible", timeout=10000)
             else:
                 time.sleep(3)
 
