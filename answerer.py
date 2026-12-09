@@ -212,13 +212,19 @@ class Answerer:
         stage = "open_question"
         try:
             response = self._page.goto(question_url, wait_until="domcontentloaded", timeout=30000)
-            time.sleep(2)
             if blocker := self._page_blocker():
                 return failed(blocker)
             if response is not None and response.status >= 400:
                 return failed("open_question")
 
             stage = "answer_editor"
+            # The answer bar can be visible before Baidu binds its click handler.
+            try:
+                self._page.wait_for_load_state("load", timeout=10000)
+            except PlaywrightTimeout:
+                self.log_cb(f"[warn] qid={question_qid} question load timed out")
+            if blocker := self._page_blocker():
+                return failed(blocker)
             textarea = self._find_answer_editor()
             if blocker := self._page_blocker():
                 return failed(blocker)
