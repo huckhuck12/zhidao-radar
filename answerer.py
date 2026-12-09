@@ -15,6 +15,7 @@ import threading
 from pathlib import Path
 from dataclasses import dataclass, field
 from typing import Callable, Optional
+from urllib.parse import urlsplit
 
 from playwright.sync_api import sync_playwright, Page, BrowserContext
 
@@ -29,6 +30,7 @@ class AnswerLog:
     answer_text: str
     success: bool
     timestamp: float = field(default_factory=time.time)
+    failure_reason: str = ""
 
     def to_row(self) -> dict:
         return {
@@ -154,21 +156,38 @@ class Answerer:
             except Exception: pass
         self.log_cb("浏览器已关闭")
 
+    def _page_blocker(self) -> str:
+        location = urlsplit(self._page.url)
+        title = self._page.title()
+        if "/verify" in location.path or "安全验证" in title or "验证码" in title:
+            return "verification_required"
+        if location.hostname in {"passport.baidu.com", "wappass.baidu.com"}:
+            return "verification_required" if "verify" in location.path else "login_required"
+        return ""
+
     # ------------------------------------------------------------------
     def answer(self, question_url: str, question_qid: str, answer_text: str, *, before_submit=None) -> AnswerLog:
+        def failed(reason: str) -> AnswerLog:
+            self.log_cb(f"[fail] qid={question_qid} reason={reason}")
+            return AnswerLog(question_qid, question_url, answer_text, False, failure_reason=reason)
+
         with self._lock:
             count = self._answered.get(question_qid, 0)
             if count >= self.max_per_question:
-                self.log_cb(f"[skip] qid={question_qid} 已答 {count} 次")
-                return AnswerLog(question_qid, question_url, answer_text, False)
+                return failed("answer_limit")
 
         if not self._page:
             raise RuntimeError("未启动浏览器，请先调用 start()")
 
         self.log_cb(f"打开: {question_url}")
+        stage = "open_question"
         try:
-            self._page.goto(question_url, wait_until="domcontentloaded", timeout=30000)
+            response = self._page.goto(question_url, wait_until="domcontentloaded", timeout=30000)
             time.sleep(2)
+            if blocker := self._page_blocker():
+                return failed(blocker)
+            if response is not None and response.status >= 400:
+                return failed("open_question")
 
             # 点「我要回答」或类似按钮
             for btn_sel in [
@@ -185,7 +204,11 @@ class Answerer:
                 except Exception:
                     continue
 
+            if blocker := self._page_blocker():
+                return failed(blocker)
+
             # 找输入框
+            stage = "answer_editor"
             textarea = None
             for sel in [
                 "div.ask-edit-area textarea",
@@ -202,8 +225,7 @@ class Answerer:
                     continue
 
             if textarea is None:
-                self.log_cb("[fail] 未找到答题输入框（页面结构可能变了）")
-                return AnswerLog(question_qid, question_url, answer_text, False)
+                return failed("editor_missing")
 
             textarea.click()
             time.sleep(0.5)
@@ -211,6 +233,7 @@ class Answerer:
             time.sleep(0.8)
 
             # 提交
+            stage = "submit_button"
             submitted = False
             selectors = [
                 "button.answer-submit-btn",
@@ -223,14 +246,16 @@ class Answerer:
                 re.compile(r"^(?:回答成功|回答已提交|回答提交成功|回答发布成功)[。！!\s]*$")
             ) if before_submit is not None else None
             if receipt is not None and any(item.is_visible() for item in receipt.all()):
-                return AnswerLog(question_qid, question_url, answer_text, False)
+                return failed("existing_receipt")
             for btn_sel in selectors:
                 try:
                     btn = self._page.query_selector(btn_sel)
                     if btn and btn.is_visible():
                         if before_submit is not None:
+                            if not btn.is_enabled():
+                                continue
                             if not before_submit():
-                                return AnswerLog(question_qid, question_url, answer_text, False)
+                                return failed("question_changed")
                             btn.click(timeout=5000)
                             submitted = True
                             break
@@ -243,15 +268,16 @@ class Answerer:
                     continue
 
             if not submitted:
-                self.log_cb("[fail] 未找到提交按钮")
-                return AnswerLog(question_qid, question_url, answer_text, False)
+                return failed(self._page_blocker() or "submit_unavailable")
 
+            stage = "receipt"
             if receipt is not None:
                 receipt.first.wait_for(state="visible", timeout=10000)
             else:
                 time.sleep(3)
 
             # 保存计数
+            stage = "save_answer_count"
             with self._lock:
                 self._answered[question_qid] = count + 1
                 self._save_answered()
@@ -260,5 +286,5 @@ class Answerer:
             return AnswerLog(question_qid, question_url, answer_text, True)
 
         except Exception as e:
-            self.log_cb(f"[error] {question_qid}: {e}")
-            return AnswerLog(question_qid, question_url, answer_text, False)
+            self.log_cb(f"[error] qid={question_qid} stage={stage} type={type(e).__name__}")
+            return failed(stage)

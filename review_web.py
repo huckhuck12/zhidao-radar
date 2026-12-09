@@ -515,9 +515,13 @@ def publish_answer(body, row):
     if not BAIDU_STATE_PATH.exists() and not cookie:
         abort(409, "请先登录百度。")
     answerer = Answerer(cookie=cookie, headless=True, max_per_question=1,
-                        storage_state_path=str(BAIDU_STATE_PATH), log_callback=lambda _: None)
+                        storage_state_path=str(BAIDU_STATE_PATH), log_callback=logger.info)
     try:
-        answerer.start()
+        try:
+            answerer.start()
+        except (PlaywrightError, OSError, ValueError) as exc:
+            logger.warning("Baidu answer browser startup failed qid=%s type=%s", match[1], type(exc).__name__)
+            return jsonify(error="服务器无法启动百度答题浏览器，请稍后重试。"), 503
         result = answerer.answer(
             f"https://zhidao.baidu.com/question/{match[1]}.html", match[1], draft,
             before_submit=lambda: work_queue.reserve_answer_submission(url, row["share_url"]),
@@ -527,9 +531,26 @@ def publish_answer(body, row):
     if result.success and work_queue.record_answer(url, row["share_url"]):
         return jsonify(ok=True)
     if work_queue.answer_submission_started(url):
+        logger.warning("Baidu answer unconfirmed qid=%s reason=%s",
+                       match[1], result.failure_reason or "record_answer")
         return jsonify(error="百度没有返回可确认的回执。请打开原问题核对，确认发布后标记为已回答。",
                        unconfirmed=True), 409
-    return jsonify(error="未能提交回答。请检查百度登录状态，或打开原问题发布。"), 422
+    reason = result.failure_reason
+    logger.warning("Baidu answer failed before submission qid=%s reason=%s", match[1], reason)
+    if reason == "question_changed":
+        return jsonify(error="问题状态已变更，请重新打开并核对。"), 409
+    messages = {
+        "answer_limit": "系统已有这条问题的答题记录。请打开原问题核对。",
+        "verification_required": "百度要求安全验证。请打开原问题，按百度的提示验证后继续。",
+        "login_required": "百度要求重新登录。请在工作台的账号设置中登录百度后重试。",
+        "open_question": "服务器未能打开百度原问题。请打开原问题检查页面是否可访问。",
+        "editor_missing": "百度页面没有显示答题输入框。请打开原问题，查看是否还能回答。",
+        "answer_editor": "工作台未能填写百度的答题输入框。请打开原问题发布。",
+        "submit_unavailable": "百度页面没有可用的提交按钮。请打开原问题查看。",
+        "submit_button": "工作台未能操作百度的提交按钮。请打开原问题查看。",
+        "existing_receipt": "百度页面已显示提交成功的提示。请打开原问题核对。",
+    }
+    return jsonify(error=messages.get(reason, "未能提交回答。请打开原问题核对。")), 422
 
 
 if __name__ == "__main__":
