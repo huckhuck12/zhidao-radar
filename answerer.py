@@ -167,7 +167,7 @@ class Answerer:
 
     def _find_answer_editor(self):
         page = self._page
-        editor_iframe = "#answer-editor iframe[id$='_iframe']"
+        editor_iframe = "#answer-editor iframe[id^='ueditor_']"
         answer_bar = page.locator("#answer-bar")
         iframe_editor = page.frame_locator(editor_iframe).locator("body[contenteditable='true']")
         if answer_bar.is_visible() or page.locator(editor_iframe).is_visible():
