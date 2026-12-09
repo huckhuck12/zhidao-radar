@@ -562,6 +562,8 @@ def publish_answer(body, row):
             "verification_required": "提交时百度要求安全验证。",
         }
         message = messages.get(result.failure_reason, "百度没有返回可确认的发布回执。")
+        if result.failure_detail:
+            message += f"（{result.failure_detail}）"
         return jsonify(error=message + "请到原问题或「我的回答」核对。", unconfirmed=True), 409
     reason = result.failure_reason
     logger.warning("Baidu answer failed before submission qid=%s reason=%s", match[1], reason)

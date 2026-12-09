@@ -15,6 +15,7 @@ import time
 import threading
 from pathlib import Path
 from dataclasses import dataclass, field
+from html import unescape
 from typing import Callable, Optional
 from urllib.parse import urlsplit
 
@@ -34,6 +35,7 @@ class AnswerLog:
     success: bool
     timestamp: float = field(default_factory=time.time)
     failure_reason: str = ""
+    failure_detail: str = ""
 
     def to_row(self) -> dict:
         return {
@@ -197,7 +199,7 @@ class Answerer:
                 return editor
         return None
 
-    def _submit_with_receipt(self, button, receipt, qid: str) -> str:
+    def _submit_with_receipt(self, button, receipt, qid: str) -> tuple[str, str]:
         requests = []
         finished = []
 
@@ -224,37 +226,50 @@ class Answerer:
             try:
                 button.click(timeout=5000)
                 receipt.wait_for(state="visible", timeout=10000)
-                return ""
+                return "", ""
             except PlaywrightTimeout:
                 if not requests:
-                    return self._page_blocker() or "submit_request_missing"
+                    return self._page_blocker() or "submit_request_missing", ""
                 if len(requests) != 1 or len(finished) != 1:
-                    return "submit_response_missing"
+                    return "submit_response_missing", ""
 
                 response = finished[0].response()
                 if response is None:
-                    return "submit_response_missing"
+                    return "submit_response_missing", ""
                 logger.warning("Baidu answer response without page receipt qid=%s http=%s", qid, response.status)
                 if not response.ok:
-                    return "submit_http_error"
+                    return "submit_http_error", ""
                 try:
                     data = response.json()
                 except (ValueError, PlaywrightError):
-                    return "receipt"
-                code = str(data.get("errorNo", "")) if isinstance(data, dict) else ""
+                    return "receipt", ""
+                if not isinstance(data, dict):
+                    return "receipt", ""
+                code = str(data.get("errorNo", data.get("errno", "")))
                 if not re.fullmatch(r"-?[0-9]{1,12}", code):
-                    return "receipt"
+                    return "receipt", ""
                 logger.warning("Baidu answer response code qid=%s error_no=%s", qid, code)
-                return "submit_acknowledged" if code == "0" else "submit_rejected"
+                if code == "0":
+                    return "submit_acknowledged", ""
+                detail = f"错误码 {code}"
+                info = data.get("data", data)
+                info = info.get("info") if isinstance(info, dict) else None
+                if isinstance(info, str):
+                    message = unescape(re.sub(r"<[^>]*>", "", info[:2000]))
+                    message = "".join(char if char.isprintable() else " " for char in message)
+                    if message := " ".join(message.split())[:240]:
+                        detail += f" · {message}"
+                return "submit_rejected", detail
         finally:
             page.remove_listener("request", track)
             page.remove_listener("requestfinished", track_finished)
 
     # ------------------------------------------------------------------
     def answer(self, question_url: str, question_qid: str, answer_text: str, *, before_submit=None) -> AnswerLog:
-        def failed(reason: str) -> AnswerLog:
+        def failed(reason: str, detail: str = "") -> AnswerLog:
             self.log_cb(f"[fail] qid={question_qid} reason={reason}")
-            return AnswerLog(question_qid, question_url, answer_text, False, failure_reason=reason)
+            return AnswerLog(question_qid, question_url, answer_text, False,
+                             failure_reason=reason, failure_detail=detail)
 
         with self._lock:
             count = self._answered.get(question_qid, 0)
@@ -324,8 +339,9 @@ class Answerer:
                             if not before_submit():
                                 return failed("question_changed")
                             stage = "receipt"
-                            if reason := self._submit_with_receipt(btn, receipt, question_qid):
-                                return failed(reason)
+                            reason, detail = self._submit_with_receipt(btn, receipt, question_qid)
+                            if reason:
+                                return failed(reason, detail)
                             submitted = True
                             break
                         btn.click()
