@@ -409,6 +409,37 @@ def collect_for_review(job, tieba_invitations=False):
         collection_result.update(state="failed", message="采集结果保存失败，请重试。", count=0)
 
 
+@app.route("/review/api/collection/settings", methods=["GET", "POST"])
+def collection_settings():
+    with collection_lock:
+        if request.method == "GET":
+            return jsonify(config.load_collection())
+        if not request.is_json or request.headers.get("X-Review-Request") != "1":
+            abort(403, "此操作须从审核工作台发起。")
+        body = request.get_json()
+        if not isinstance(body, dict):
+            abort(400, "采集设置格式无效。")
+        sources = body.get("sources")
+        queries = body.get("search_queries")
+        maximum = body.get("max_questions_per_query")
+        interval = body.get("request_interval")
+        if not isinstance(sources, list) or not sources or any(source not in ("zhidao", "tieba") for source in sources):
+            abort(400, "请选择至少一个有效的检索来源。")
+        if not isinstance(queries, list) or any(not isinstance(query, str) for query in queries):
+            abort(400, "搜索词格式无效。")
+        if type(maximum) is not int or not 5 <= maximum <= 100:
+            abort(400, "每个搜索词的采集数量须为 5 到 100 的整数。")
+        if type(interval) not in (int, float) or not 1 <= interval <= 30:
+            abort(400, "检索间隔须为 1 到 30 秒。")
+        config.save_collection(dict(
+            sources=list(dict.fromkeys(sources)),
+            search_queries=[query.strip() for query in queries if query.strip()],
+            max_questions_per_query=maximum,
+            request_interval=float(interval),
+        ))
+        return jsonify(ok=True)
+
+
 @app.get("/review/api/collection")
 def collection_status():
     with collection_lock:
@@ -436,6 +467,7 @@ def collection_control():
             if any(active_login_job(job) for job in login_jobs.values()):
                 abort(409, "请先完成或关闭远程账号登录。")
             settings = config.load()
+            settings.update(config.load_collection())
             tieba_invitations = operation == "start_tieba_invitations"
             queries = TIEBA_INVITATION_QUERIES if tieba_invitations else settings.get("search_queries")
             if not queries:

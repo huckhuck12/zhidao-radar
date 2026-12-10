@@ -96,6 +96,10 @@ h3 { font-size: 17px; margin-bottom: 10px; }
 .primary { color: white; background: var(--accent); border-color: var(--accent); font-weight: 700; }
 label { display: block; color: var(--muted); font-size: 14px; margin-bottom: 4px; }
 input { width: 100%; min-height: 44px; padding: 9px 11px; border: 1px solid #aebeb1; border-radius: 8px; }
+#collection-settings { display: grid; gap: 8px; margin-top: 12px; }
+#collection-settings fieldset { margin: 0; border: 1px solid var(--line); border-radius: 8px; }
+#collection-settings input[type="checkbox"] { width: auto; min-height: auto; }
+#collection-settings textarea { width: 100%; padding: 9px 11px; border: 1px solid #aebeb1; border-radius: 8px; font: inherit; }
 .field { flex: 1 1 180px; }
 .fields { align-items: end; }
 .file-list { overflow-wrap: anywhere; padding-left: 22px; line-height: 1.55; }

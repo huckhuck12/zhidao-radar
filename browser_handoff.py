@@ -25,7 +25,7 @@ class BrowserHandoff:
         self.log = log
         self.timeout = timeout
 
-    async def wait(self, ready, *, notice="采集已暂停，请在手机上接管浏览器并完成验证。",
+    async def wait(self, ready, *, clip=None, notice="采集已暂停，请在手机上接管浏览器并完成验证。",
                    success="原页面已恢复，继续采集。", retry="当前窗口尚未恢复原页面。请完成验证后再点继续。"):
         """Wait for an operator to continue once the original page is ready."""
         try:
@@ -33,7 +33,9 @@ class BrowserHandoff:
                 # The HTTPS proxy is the only route from outside the container.
                 for port, command in (
                     (5901, ["x11vnc", "-localhost", "-nopw", "-rfbport", "5901", "-forever",
-                            "-shared", "-noremote", "-noxdamage", "-nosel", "-quiet"]),
+                            "-shared", "-noremote", "-noxdamage", "-nosel", "-quiet",
+                            "-cursor", "arrow", "-wait", "12", "-defer", "5"]
+                            + (["-clip", clip] if clip else [])),
                     (6081, ["websockify", "127.0.0.1:6081", "127.0.0.1:5901"]),
                 ):
                     process = subprocess.Popen(command, stdout=subprocess.DEVNULL,

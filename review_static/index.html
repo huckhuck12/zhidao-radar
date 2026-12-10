@@ -12,7 +12,7 @@
     <div class="header-inner">
       <a class="brand" href="/review/"><span class="brand-mark" aria-hidden="true">✓</span>审核工作台</a>
       <nav aria-label="工作台导航">
-        <a href="/panel/?section=collection">采集</a>
+        <a href="#collection">采集</a>
         <a href="/panel/?section=library">资源库</a>
         <a href="/review/accounts/">账号</a>
       </nav>
@@ -24,16 +24,31 @@
         <h1 id="queue-title">问题队列</h1>
         <button id="refresh" class="plain" type="button">刷新</button>
       </div>
-      <div class="collection">
+      <div class="collection" id="collection">
         <div class="actions">
           <button id="start-collection" class="primary" type="button">开始采集</button>
           <button id="start-tieba-invitations" type="button">找贴吧留邮箱帖</button>
           <button id="stop-collection" type="button" hidden>停止采集</button>
-          <a href="/panel/?section=collection">采集设置</a>
+          <button id="open-collection-settings" type="button">采集设置</button>
         </div>
+        <form id="collection-settings" hidden>
+          <fieldset>
+            <legend>检索来源</legend>
+            <label><input type="checkbox" name="sources" value="zhidao"> 百度知道</label>
+            <label><input type="checkbox" name="sources" value="tieba"> 百度贴吧</label>
+          </fieldset>
+          <label class="field">搜索词（每行一个）<textarea name="search_queries" rows="4"></textarea></label>
+          <label class="field">每个搜索词最多采集<input type="number" name="max_questions_per_query" min="5" max="100" required></label>
+          <label class="field">检索请求间隔（秒）<input type="number" name="request_interval" min="1" max="30" step="any" required></label>
+          <div class="actions">
+            <button type="submit" class="primary">保存设置</button>
+            <button id="close-collection-settings" type="button">关闭</button>
+          </div>
+        </form>
+        <p id="collection-settings-message" class="hint" role="status" hidden></p>
         <p id="collection-message" class="hint" role="status"></p>
         <div id="collection-verification" class="actions" hidden>
-          <a href="/browser-verification/vnc.html?autoconnect=true&amp;resize=scale&amp;path=browser-verification%2Fwebsockify" target="_blank" rel="noopener">打开验证窗口</a>
+          <a href="/browser-verification/vnc.html?autoconnect=true&amp;resize=scale&amp;quality=4&amp;show_dot=true&amp;path=browser-verification%2Fwebsockify" target="_blank" rel="noopener">打开验证窗口</a>
           <button id="resume-collection" type="button">验证完成，继续采集</button>
         </div>
       </div>

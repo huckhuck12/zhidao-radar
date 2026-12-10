@@ -4,9 +4,12 @@
 """
 
 import json
+from tempfile import NamedTemporaryFile
 from pathlib import Path
 
 SETTINGS_PATH = Path("data/settings.json")
+COLLECTION_SETTINGS_PATH = Path("data/collection_settings.json")
+COLLECTION_SETTINGS = ("sources", "search_queries", "max_questions_per_query", "request_interval")
 
 DEFAULT_SETTINGS = {
     "baidu_cookie": "",
@@ -46,6 +49,26 @@ def save(s: dict):
     SETTINGS_PATH.write_text(
         json.dumps(s, ensure_ascii=False, indent=2), encoding="utf-8"
     )
+
+
+def load_collection():
+    settings = load()
+    if COLLECTION_SETTINGS_PATH.exists():
+        settings.update(json.loads(COLLECTION_SETTINGS_PATH.read_text(encoding="utf-8")))
+    return {key: settings[key] for key in COLLECTION_SETTINGS}
+
+
+def save_collection(settings):
+    COLLECTION_SETTINGS_PATH.parent.mkdir(parents=True, exist_ok=True)
+    with NamedTemporaryFile(mode="w", encoding="utf-8", dir=COLLECTION_SETTINGS_PATH.parent, delete=False) as file:
+        temporary = Path(file.name)
+        try:
+            json.dump(settings, file, ensure_ascii=False, indent=2)
+            file.close()
+            temporary.replace(COLLECTION_SETTINGS_PATH)
+        finally:
+            file.close()
+            temporary.unlink(missing_ok=True)
 
 
 def reset():

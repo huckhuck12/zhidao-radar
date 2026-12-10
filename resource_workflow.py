@@ -468,7 +468,7 @@ def _render_quark_login(account):
             st.rerun(scope="fragment")
     if active:
         if job.awaiting_verification and not job.stop_requested.is_set():
-            viewer = "/browser-verification/vnc.html?autoconnect=true&resize=scale&path=browser-verification%2Fwebsockify"
+            viewer = "/browser-verification/vnc.html?autoconnect=true&resize=scale&quality=4&show_dot=true&path=browser-verification%2Fwebsockify"
             st.markdown(f"[在新标签页打开夸克登录窗口]({viewer})")
             render_login_qr(job, "quark", "夸克 App")
             iframe(viewer, height=520)

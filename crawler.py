@@ -26,7 +26,7 @@ from pathlib import Path
 from typing import List, Optional
 from urllib.parse import parse_qs, quote, urlsplit
 
-from playwright.async_api import async_playwright
+from playwright.async_api import Error as PlaywrightError, async_playwright
 
 UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -235,7 +235,7 @@ class Crawler:
             no_viewport=bool(self.handoff),
             locale="zh-CN",
             timezone_id="Asia/Shanghai",
-            args=["--start-maximized", "--window-size=1024,768", "--window-position=0,0"] if self.handoff
+            args=["--kiosk", "--force-device-scale-factor=1", "--window-size=1024,768", "--window-position=0,0"] if self.handoff
             else ["--disable-blink-features=AutomationControlled"],
         )
         self._context.set_default_timeout(25000)
@@ -308,12 +308,43 @@ class Crawler:
                     return False
                 return bool(await page.query_selector(RESULT_SELECTOR) or await page.get_by_text("没有找到", exact=False).count())
 
-            if await self.handoff.wait(original_page_ready):
+            if await self.handoff.wait(original_page_ready, clip=await self._verification_clip(page)):
                 return False
         if not self.blocked_reason:
             self.blocked_reason = f"{stage} · {reason}"
             self._log(f"{self.blocked_reason}，本轮已停止采集。", "warn")
         return True
+
+    async def _verification_clip(self, page):
+        try:
+            await page.bring_to_front()
+            return await page.evaluate("""() => {
+                if (screenX !== 0 || screenY !== 0 || innerWidth !== screen.width ||
+                    innerHeight !== screen.height || devicePixelRatio !== 1) return null;
+                const candidates = document.querySelectorAll(
+                    '#verify-wrap, #verifyWrap, #captcha, #vcode, [role="dialog"], ' +
+                    'iframe[src*="captcha"], iframe[src*="verify"]'
+                );
+                const visible = [...candidates].filter(element => {
+                    const style = getComputedStyle(element);
+                    const rect = element.getBoundingClientRect();
+                    return style.visibility === 'visible' && rect.width >= 180 &&
+                        rect.height >= 100 && rect.left >= 0 && rect.top >= 0 &&
+                        rect.right <= innerWidth && rect.bottom <= innerHeight;
+                });
+                const containers = visible.filter(element =>
+                    !visible.some(other => other !== element && other.contains(element))
+                );
+                if (containers.length !== 1) return null;
+                const rect = containers[0].getBoundingClientRect();
+                const left = Math.max(0, Math.floor(rect.left) - 24);
+                const top = Math.max(0, Math.floor(rect.top) - 24);
+                const right = Math.min(innerWidth, Math.ceil(rect.right) + 24);
+                const bottom = Math.min(innerHeight, Math.ceil(rect.bottom) + 24);
+                return `${right - left}x${bottom - top}+${left}+${top}`;
+            }""")
+        except PlaywrightError:
+            return None
 
     async def _search_once(self, query: str, max_per_query: int, source: str = "zhidao"):
         """单次搜索指定来源，返回 (status, questions)；status ∈ ok/empty/blocked/error"""

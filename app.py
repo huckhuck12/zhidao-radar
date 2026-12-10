@@ -131,42 +131,45 @@ with st.sidebar:
             settings["baidu_cookie"] = cookie
             config.save(settings)
 
-    # 搜索词
-    st.markdown("#### 🔍 搜索关键词")
-    source_options = {"zhidao": "百度知道", "tieba": "百度贴吧"}
-    picked = st.multiselect(
-        "检索来源",
-        options=list(source_options.keys()),
-        default=[s for s in settings.get("sources", ["zhidao"]) if s in source_options],
-        format_func=lambda k: source_options[k],
-        help="来源越多请求越多，越容易被百度风控",
-    )
-    settings["sources"] = picked or ["zhidao"]
-    config.save(settings)
-    queries_input = st.text_area(
-        "每行一个",
-        value="\n".join(settings.get("search_queries", [])),
-        height=100,
-        help="建议每次 3-5 个词，词越多越容易触发百度安全验证",
-    )
-    queries = [q.strip() for q in queries_input.split("\n") if q.strip()]
-    settings["search_queries"] = queries
-    config.save(settings)
+    if os.getenv("BROWSER_HANDOFF") == "1":
+        st.markdown("[在审核工作台修改采集设置](/review/#collection)")
+    else:
+        # 搜索词
+        st.markdown("#### 🔍 搜索关键词")
+        source_options = {"zhidao": "百度知道", "tieba": "百度贴吧"}
+        picked = st.multiselect(
+            "检索来源",
+            options=list(source_options.keys()),
+            default=[s for s in settings.get("sources", ["zhidao"]) if s in source_options],
+            format_func=lambda k: source_options[k],
+            help="来源越多请求越多，越容易被百度风控",
+        )
+        settings["sources"] = picked or ["zhidao"]
+        config.save(settings)
+        queries_input = st.text_area(
+            "每行一个",
+            value="\n".join(settings.get("search_queries", [])),
+            height=100,
+            help="建议每次 3-5 个词，词越多越容易触发百度安全验证",
+        )
+        queries = [q.strip() for q in queries_input.split("\n") if q.strip()]
+        settings["search_queries"] = queries
+        config.save(settings)
 
-    # 节流参数 —— 注意 streamlit 1.67 要求 value/step/min/max 类型一致
-    st.markdown("#### 🕐 节流参数")
-    settings["max_questions_per_query"] = st.number_input(
-        "每个搜索词最多采集",
-        min_value=5, max_value=100, step=5,
-        value=int(settings.get("max_questions_per_query", 15)),
-        help="值越大单次请求返回的结果越多，越容易被百度风控。建议 10-20",
-    )
-    settings["request_interval"] = st.number_input(
-        "检索请求间隔（秒）",
-        min_value=1.0, max_value=30.0, step=1.0,
-        value=float(settings.get("request_interval", 8.0)),
-        help="建议 8-10 秒。低于 5 秒连续搜索很容易触发百度安全验证",
-    )
+        # 节流参数 —— 注意 streamlit 1.67 要求 value/step/min/max 类型一致
+        st.markdown("#### 🕐 节流参数")
+        settings["max_questions_per_query"] = st.number_input(
+            "每个搜索词最多采集",
+            min_value=5, max_value=100, step=5,
+            value=int(settings.get("max_questions_per_query", 15)),
+            help="值越大单次请求返回的结果越多，越容易被百度风控。建议 10-20",
+        )
+        settings["request_interval"] = st.number_input(
+            "检索请求间隔（秒）",
+            min_value=1.0, max_value=30.0, step=1.0,
+            value=float(settings.get("request_interval", 8.0)),
+            help="建议 8-10 秒。低于 5 秒连续搜索很容易触发百度安全验证",
+        )
     if mode == "answer":
         settings["answer_interval"] = st.number_input(
             "答题间隔（秒）",
@@ -184,6 +187,9 @@ with st.sidebar:
             help="关掉就能看到浏览器在点什么，调试用",
         )
     config.save(settings)
+
+    if os.getenv("BROWSER_HANDOFF") == "1":
+        settings = {**settings, **config.load_collection()}
 
     # 状态
     st.divider()
@@ -340,7 +346,7 @@ def render_collection_controls(settings):
 
         if running and job.awaiting_verification and not stopping:
             st.warning("百度要求人工验证，采集已暂停。远程窗口最多保留 5 分钟。")
-            st.markdown("[在手机上接管浏览器](/browser-verification/vnc.html?autoconnect=true&resize=scale&path=browser-verification%2Fwebsockify)")
+            st.markdown("[在手机上接管浏览器](/browser-verification/vnc.html?autoconnect=true&resize=scale&quality=4&show_dot=true&path=browser-verification%2Fwebsockify)")
             st.caption("在远程窗口完成验证，让原来的百度页面恢复，再回这里继续。")
             if st.button("继续采集"):
                 job.resume_requested.set()
@@ -550,7 +556,7 @@ def _render_baidu_login():
     if running:
         stopping = job.stop_requested.is_set()
         if job.awaiting_verification and not stopping:
-            viewer = "/browser-verification/vnc.html?autoconnect=true&resize=scale&path=browser-verification%2Fwebsockify"
+            viewer = "/browser-verification/vnc.html?autoconnect=true&resize=scale&quality=4&show_dot=true&path=browser-verification%2Fwebsockify"
             st.markdown(f"[在新标签页打开百度登录窗口]({viewer})")
             st.caption("在百度首页点「登录」，按页面提示完成后，回到此处保存会话。")
             render_login_qr(job, "baidu", "百度 App")

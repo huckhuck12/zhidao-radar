@@ -10,6 +10,62 @@ const stopCollection = document.querySelector("#stop-collection");
 const resumeCollection = document.querySelector("#resume-collection");
 const collectionMessage = document.querySelector("#collection-message");
 const verification = document.querySelector("#collection-verification");
+const settingsForm = document.querySelector("#collection-settings");
+const settingsMessage = document.querySelector("#collection-settings-message");
+const openSettings = document.querySelector("#open-collection-settings");
+const closeSettings = document.querySelector("#close-collection-settings");
+
+function showSettingsMessage(message) {
+  settingsMessage.textContent = message;
+  settingsMessage.hidden = !message;
+}
+
+openSettings.addEventListener("click", async () => {
+  openSettings.disabled = true;
+  showSettingsMessage("");
+  try {
+    const settings = await api("collection/settings");
+    for (const source of settingsForm.elements.sources) {
+      source.checked = settings.sources.includes(source.value);
+    }
+    settingsForm.elements.search_queries.value = settings.search_queries.join("\n");
+    settingsForm.elements.max_questions_per_query.value = settings.max_questions_per_query;
+    settingsForm.elements.request_interval.value = settings.request_interval;
+    settingsForm.hidden = false;
+    settingsForm.elements.search_queries.focus();
+  } catch (error) {
+    showSettingsMessage(error.message);
+  } finally {
+    openSettings.disabled = !settingsForm.hidden;
+  }
+});
+
+closeSettings.addEventListener("click", () => {
+  settingsForm.hidden = true;
+  openSettings.disabled = false;
+  openSettings.focus();
+  showSettingsMessage("");
+});
+
+settingsForm.addEventListener("submit", async event => {
+  event.preventDefault();
+  const data = new FormData(settingsForm);
+  const save = settingsForm.querySelector("[type=submit]");
+  save.disabled = closeSettings.disabled = true;
+  try {
+    await api("collection/settings", {
+      sources: data.getAll("sources"),
+      search_queries: data.get("search_queries").split("\n"),
+      max_questions_per_query: Number(data.get("max_questions_per_query")),
+      request_interval: Number(data.get("request_interval")),
+    });
+    showSettingsMessage("采集设置已保存，下次启动时生效。");
+  } catch (error) {
+    showSettingsMessage(error.message);
+  } finally {
+    save.disabled = closeSettings.disabled = false;
+  }
+});
 let questions = [];
 let filter = "pending";
 let selection = null;
