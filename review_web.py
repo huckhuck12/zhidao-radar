@@ -6,6 +6,7 @@ import os
 import secrets
 import sqlite3
 import time
+from contextlib import ExitStack
 from threading import Lock, Thread
 from urllib.parse import urlsplit
 
@@ -23,10 +24,10 @@ from collection_job import CollectionJob
 from crawler import Question
 from login_helper import STATE_PATH as BAIDU_STATE_PATH
 from quark_transfer import (
-    QuarkError, QuarkShareUnavailable, preview_candidate, read_session, read_transfer_status, save_candidate,
+    QuarkError, QuarkShareUnavailable, candidate_previewer, read_session, read_transfer_status, save_candidate,
 )
 from resource_workflow import (
-    PanSouError, _resource_keyword, _save_quark_share, _search_pansou, _search_variants, _share_provider,
+    PanSouError, _resource_keyword, _save_quark_share, _search_haisou, _search_pansou, _search_variants, _share_provider,
     share_from_account,
 )
 from resources import ResourceDB
@@ -303,10 +304,12 @@ def prepare_review(body, row):
         keyword = body.get("keyword", "")
         if not isinstance(keyword, str) or len(keyword) > 200 or not keyword.strip():
             abort(400, "请输入资源关键词。")
-        candidates = search_candidates(keyword.strip())
+        candidates = None
     excluded = body.get("exclude", [])
     if not isinstance(excluded, list) or len(excluded) > 20 or not all(isinstance(url, str) for url in excluded):
         abort(400, "候选列表无效。")
+    if candidates is None:
+        candidates = search_candidates(keyword.strip(), excluded)
     candidate, names, more = preview_first(candidates, excluded, account, report_failure=bool(manual_url or body.get("existing")))
     return jsonify(present_candidate(row, account, candidate, names, more))
 
@@ -316,23 +319,48 @@ def present_candidate(row, account, candidate, names, more):
     return dict(url=candidate["url"], title=candidate["title"], names=names, more=more, token=token)
 
 
-def search_candidates(keyword):
+def search_candidates(keyword, excluded=()):
+    seen = set(excluded)
+    pansou_error = None
     for query in _search_variants(keyword):
-        candidates = _search_pansou(query, "quark")
-        if candidates:
-            return candidates
-    return []
+        started = time.monotonic()
+        try:
+            candidates = _search_pansou(query, "quark")
+        except PanSouError as error:
+            pansou_error = error
+            break
+        logger.info("PanSou search took %.2fs (%d results)", time.monotonic() - started, len(candidates))
+        distinct = [candidate for candidate in candidates if candidate["url"] not in seen][:3]
+        seen.update(candidate["url"] for candidate in distinct)
+        yield from distinct
+    started = time.monotonic()
+    candidates = _search_haisou(keyword)
+    logger.info("Haisou search took %.2fs (%d results)", time.monotonic() - started, len(candidates))
+    distinct = {}
+    for candidate in candidates:
+        if candidate["url"] not in seen:
+            distinct.setdefault(candidate["url"], candidate)
+    if not distinct and pansou_error:
+        raise pansou_error
+    yield from list(distinct.values())[:3]
 
 
 def preview_first(candidates, excluded, account, *, report_failure=False):
     last_error = None
-    for candidate in [item for item in candidates if item["url"] not in excluded][:3]:
-        try:
-            names, more = preview_candidate(candidate["url"], candidate["password"], account)
-        except QuarkShareUnavailable as error:
-            last_error = error
-            continue
-        return candidate, names, more
+    with ExitStack() as stack:
+        preview = None
+        for candidate in (item for item in candidates if item["url"] not in excluded):
+            if preview is None:
+                preview = stack.enter_context(candidate_previewer(account))
+            started = time.monotonic()
+            try:
+                names, more = preview(candidate["url"], candidate["password"])
+            except QuarkShareUnavailable as error:
+                last_error = error
+                continue
+            finally:
+                logger.info("Quark candidate preview took %.2fs", time.monotonic() - started)
+            return candidate, names, more
     if last_error and report_failure:
         raise last_error
     raise QuarkError("没有找到可读取的候选。可以换关键词或粘贴夸克分享。")
@@ -377,6 +405,26 @@ def start_preparation():
         preparation_thread.start()
 
 
+def save_collected_rows(rows, tieba_invitations=False):
+    questions = []
+    for row in rows:
+        title, snippet = row["title"], row["snippet"]
+        if tieba_invitations:
+            if row["source"] != "tieba" or not (EMAIL_INVITATION.search(title) or EMAIL_INVITATION.search(snippet)):
+                continue
+            title = EMAIL_ADDRESS.sub("[邮箱已隐藏]", title)
+            snippet = EMAIL_ADDRESS.sub("[邮箱已隐藏]", snippet)
+        elif not classifier.is_resource_request(title, snippet):
+            continue
+        questions.append(Question(url=row["url"], title=title, snippet=snippet, source=row["source"],
+                                  asked_at=row["asked_at"], answer_count=row["answer_count"]))
+    if questions:
+        work_queue.record_requests(questions, prepare=not tieba_invitations)
+        if not tieba_invitations:
+            start_preparation()
+    return len(questions)
+
+
 def collect_for_review(job, tieba_invitations=False):
     job.thread.join()
     try:
@@ -384,26 +432,12 @@ def collect_for_review(job, tieba_invitations=False):
             collection_result.update(state="failed", message=job.error, count=0)
             return
         outcome = job.outcome or {}
-        questions = []
-        for row in outcome.get("rows", []):
-            title, snippet = row["title"], row["snippet"]
-            if tieba_invitations:
-                if row["source"] != "tieba" or not (EMAIL_INVITATION.search(title) or EMAIL_INVITATION.search(snippet)):
-                    continue
-                title = EMAIL_ADDRESS.sub("[邮箱已隐藏]", title)
-                snippet = EMAIL_ADDRESS.sub("[邮箱已隐藏]", snippet)
-            elif not classifier.is_resource_request(title, snippet):
-                continue
-            questions.append(Question(url=row["url"], title=title, snippet=snippet, source=row["source"],
-                                      asked_at=row["asked_at"], answer_count=row["answer_count"]))
-        work_queue.record_requests(questions, prepare=not tieba_invitations)
+        count = save_collected_rows(outcome.get("rows", []), tieba_invitations)
         message = outcome.get("reason") or ""
         if tieba_invitations and outcome.get("status") == "completed":
-            message = f"采集完成，找到 {len(questions)} 篇邀请留邮箱领取资料的贴吧帖子。"
+            message = f"采集完成，找到 {count} 篇邀请留邮箱领取资料的贴吧帖子。"
         collection_result.update(state=outcome.get("status", "failed"),
-                                 message=message, count=len(questions))
-        if questions and not tieba_invitations:
-            start_preparation()
+                                 message=message, count=count)
     except (OSError, sqlite3.Error, KeyError, ValueError):
         logger.exception("Unable to save collected questions")
         collection_result.update(state="failed", message="采集结果保存失败，请重试。", count=0)
@@ -477,7 +511,7 @@ def collection_control():
                 "first_post_only": tieba_invitations,
                 "max_per_query": settings["max_questions_per_query"], "interval": settings["request_interval"],
                 "browser_dir": settings["playwright_browser_path"], "browser_handoff": os.getenv("BROWSER_HANDOFF") == "1",
-            })
+            }, on_batch=None if tieba_invitations else save_collected_rows)
             collection_job = job
             job.thread.start()
             collection_thread = Thread(target=collect_for_review, args=(job, tieba_invitations), daemon=True)
@@ -616,5 +650,7 @@ def publish_answer(body, row):
 
 
 if __name__ == "__main__":
+    logging.basicConfig(level=logging.INFO)
+    logging.getLogger("httpx").setLevel(logging.WARNING)
     start_preparation()
     serve(app, host="127.0.0.1", port=int(os.getenv("REVIEW_PORT", "8503")), threads=6)

@@ -413,6 +413,7 @@ class Crawler:
         interval: float = 3.0,
         progress_cb=None,
         sources: Optional[List[str]] = None,
+        on_batch=None,
     ) -> List[Question]:
         """按关键词和来源检索，冷却后补搜一次临时失败的组合。"""
         sources = list(dict.fromkeys(s for s in (sources or ["zhidao"]) if s in SOURCES))
@@ -451,6 +452,8 @@ class Crawler:
                 for item in res:
                     item.source_query = q
                 all_qs.extend(res)
+                if res and on_batch:
+                    on_batch(res)
                 self._log(
                     f"  本词命中 {len(res)} 条，累计 {len(all_qs)} 条"
                     f"（耗时 {time.time() - t0:.1f}s）",
@@ -460,7 +463,8 @@ class Crawler:
                     break
                 if status == "error":
                     retry.append((q, src))
-                await asyncio.sleep(interval + random.uniform(0, 1.5))
+                if i < len(pending):
+                    await asyncio.sleep(interval + random.uniform(0, 1.5))
             if self.blocked_reason:
                 pending = []
                 break
@@ -485,7 +489,8 @@ class Crawler:
         return unique
 
     # ------------------------------------------------------------------
-    async def enrich(self, qs: List[Question], concurrency: int = 3, *, first_post_only: bool = False) -> List[Question]:
+    async def enrich(self, qs: List[Question], concurrency: int = 3, *, first_post_only: bool = False,
+                     on_batch=None) -> List[Question]:
         """摘要为空的问题补抓详情页正文"""
         targets = [q for q in qs if not q.asked_at or not q.snippet or len(q.title) < 4
                    or (q.source == "zhidao" and q.answer_count is None)]
@@ -529,6 +534,9 @@ class Crawler:
                     if done["n"] % 10 == 0 or done["n"] == len(targets):
                         self._log(f"  详情进度 {done['n']}/{len(targets)}", "debug")
 
+                if on_batch:
+                    on_batch([q])
+
         await asyncio.gather(*[one(q) for q in targets])
         dated = sum(1 for q in targets if q.asked_at)
         self._log(f"详情完成：{dated}/{len(targets)} 条取得提问时间，失败 {done['fail']} 条", "info")
@@ -548,6 +556,7 @@ async def collect_questions(
     on_blocked=None,
     handoff=None,
     first_post_only: bool = False,
+    on_batch=None,
 ) -> List[Question]:
     """一次性采集入口：开浏览器 → 检索 → 补详情 → 关浏览器"""
     async with Crawler(
@@ -557,7 +566,13 @@ async def collect_questions(
         log_cb=log_cb,
         handoff=handoff,
     ) as c:
-        qs = await c.search(queries, max_per_query, interval, progress_cb, sources)
+        def publish_ready(batch):
+            ready = [q for q in batch if q.snippet and len(q.title) >= 4]
+            if ready:
+                on_batch(ready)
+
+        qs = await c.search(queries, max_per_query, interval, progress_cb, sources,
+                            publish_ready if on_batch and not first_post_only else None)
         if first_post_only:
             qs = [question for question in qs if question.source == "tieba" and question.qid.isascii()
                   and question.qid.isdecimal()]
@@ -565,7 +580,7 @@ async def collect_questions(
                 question.url = f"https://tieba.baidu.com/p/{question.qid}"
                 question.snippet = ""
         if qs and not c.blocked_reason:
-            await c.enrich(qs, first_post_only=first_post_only)
+            await c.enrich(qs, first_post_only=first_post_only, on_batch=on_batch)
         if c.blocked_reason and on_blocked:
             on_blocked(c.blocked_reason)
         return qs

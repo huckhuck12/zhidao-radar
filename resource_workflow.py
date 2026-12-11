@@ -12,12 +12,14 @@ import streamlit as st
 from streamlit.components.v1 import iframe
 
 import work_queue
+import config
 from collection_job import CollectionJob, browser_jobs
+from crawler import _find_chromium
 from quark_transfer import (
     QuarkError, QuarkShareUnavailable, create_candidate_share, preview_candidate, read_session, read_transfer_status,
     save_candidate,
 )
-from playwright.sync_api import Error as PlaywrightError
+from playwright.sync_api import Error as PlaywrightError, sync_playwright
 from resources import Resource, ResourceDB
 
 PROVIDERS = {
@@ -138,6 +140,51 @@ def _search_pansou(keyword, provider):
         if len(results) == 20:
             break
     return results
+
+
+def _search_haisou(keyword):
+    candidates = []
+    try:
+        with sync_playwright() as playwright:
+            executable = _find_chromium(config.load()["playwright_browser_path"]) if os.name == "nt" else None
+            browser = playwright.chromium.launch(timeout=15000, executable_path=os.path.abspath(executable) if executable else None)
+            try:
+                page = browser.new_page()
+                page.set_default_timeout(5000)
+                page.goto("https://haisou.cc/", wait_until="domcontentloaded", timeout=8000)
+                page.get_by_role("textbox").first.fill(keyword)
+                page.get_by_role("textbox").first.press("Enter")
+                quark = page.get_by_text("夸克", exact=True).first
+                quark.hover()
+                page.get_by_role("button", name="仅选此云盘", exact=True).click()
+                page.get_by_role("button", name="搜索", exact=True).click()
+                results = page.locator('tr:has(img[src$="/quark.png"]) a[href*="/s/"]')
+                results.first.wait_for()
+                details = results.evaluate_all("""links => links.slice(0, 3).map(link => ({
+                    url: link.href, title: link.textContent.trim()
+                }))""")
+                for detail in details:
+                    try:
+                        if not re.fullmatch(r"https://haisou\.cc/s/[A-Za-z0-9_-]+", detail["url"]):
+                            continue
+                        page.goto(detail["url"], wait_until="domcontentloaded", timeout=8000)
+                        page.get_by_role("button", name="获取该分享资源", exact=True).click()
+                        share = page.get_by_role("link", name="打开分享", exact=True)
+                        share.wait_for()
+                        url = share.get_attribute("href") or ""
+                        if _share_provider(url) != "quark":
+                            continue
+                        text = page.locator("body").inner_text()
+                        code = re.search(r"提取密码[：:]\s*([a-zA-Z0-9]{4})\b", text)
+                        candidates.append({"url": url, "title": detail["title"][:200],
+                                           "password": code[1] if code else ""})
+                    except PlaywrightError as error:
+                        logger.info("Haisou share unavailable (%s)", type(error).__name__)
+            finally:
+                browser.close()
+    except PlaywrightError as error:
+        logger.info("Haisou web search unavailable (%s)", type(error).__name__)
+    return candidates
 
 
 def _resource_keyword(title):

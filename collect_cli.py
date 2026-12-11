@@ -111,6 +111,14 @@ async def run_collection(payload, stop_path):
 
     status = "completed"
     reason = ""
+    batch_number = 0
+
+    def publish_batch(questions):
+        nonlocal batch_number
+        batch_number += 1
+        pending = stop_path.with_name("batch.tmp")
+        pending.write_text(json.dumps([q.to_dict() for q in questions], ensure_ascii=False), encoding="utf-8")
+        pending.replace(stop_path.with_name(f"batch-{batch_number:06}.json"))
 
     def mark_blocked(detail):
         nonlocal status, reason
@@ -133,6 +141,7 @@ async def run_collection(payload, stop_path):
         on_blocked=mark_blocked,
         handoff=handoff,
         first_post_only=payload.get("first_post_only", False),
+        on_batch=publish_batch if stop_path and payload.get("stream_batches") else None,
     ))
 
     while stop_path and not task.done():

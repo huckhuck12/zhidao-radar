@@ -14,7 +14,8 @@ from tempfile import TemporaryDirectory
 
 
 class CollectionJob:
-    def __init__(self, payload):
+    def __init__(self, payload, *, on_batch=None):
+        self.on_batch = on_batch
         self.messages = deque(maxlen=100)
         self.outcome = None
         self.error = None
@@ -43,6 +44,8 @@ class CollectionJob:
                 resume_file = request.with_name("resume")
                 qr_image = request.with_name("login-qr.png")
                 output = request.with_name("worker.log")
+                if self.on_batch:
+                    payload = {**payload, "stream_batches": True}
                 request.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
                 command = [sys.executable, str(Path(__file__).with_name("collect_cli.py")),
                            str(request), str(result), str(stop_file)]
@@ -58,6 +61,7 @@ class CollectionJob:
                         deadline = None
                         while process.poll() is None:
                             self._read_logs(reader)
+                            self._read_batches(request.parent)
                             self.awaiting_verification = pause_file.exists()
                             if self.interactive and self.awaiting_verification:
                                 if self.qr_requested.is_set():
@@ -88,6 +92,7 @@ class CollectionJob:
                             time.sleep(0.15)
                         process.wait()
                         self._read_logs(reader)
+                        self._read_batches(request.parent)
 
                 if result.exists():
                     self.outcome = json.loads(result.read_text(encoding="utf-8"))
@@ -102,6 +107,13 @@ class CollectionJob:
         finally:
             self.awaiting_verification = False
             self.login_qr = None
+
+    def _read_batches(self, directory):
+        if not self.on_batch:
+            return
+        for path in sorted(directory.glob("batch-*.json")):
+            self.on_batch(json.loads(path.read_text(encoding="utf-8")))
+            path.unlink()
 
 
 class BrowserJobs:

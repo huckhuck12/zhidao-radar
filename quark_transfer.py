@@ -7,6 +7,7 @@ import sqlite3
 import tempfile
 import time
 from contextlib import closing, contextmanager
+from functools import partial
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
@@ -142,19 +143,29 @@ def _share_page(request, share_id, token, page):
 
 
 def preview_candidate(url, password, account):
+    with candidate_previewer(account) as preview:
+        return preview(url, password)
+
+
+@contextmanager
+def candidate_previewer(account):
+    with _account_request(account) as (request, _):
+        yield partial(_preview_candidate, request)
+
+
+def _preview_candidate(request, url, password):
     share_id = _share_id(url)
     password = password or parse_qs(urlsplit(url).query).get("pwd", [""])[0]
-    with _account_request(account) as (request, _):
-        try:
-            token = _share_token(request, share_id, password)
-            detail = _share_page(request, share_id, token, 1)
-        except QuarkRejected as exc:
-            message = exc.provider_message
-            if re.search(r"(提取码|访问码).*(错误|不正确|无效|不能为空)|(?:invalid|incorrect|wrong) passcode", message, re.I):
-                raise QuarkShareUnavailable("提取码不正确或缺失，请核对后再试。") from exc
-            if re.search(r"分享.*(失效|过期|取消|不存在)|share (?:expired|not found)", message, re.I):
-                raise QuarkShareUnavailable("夸克提示该分享已失效或不存在。") from exc
-            raise
+    try:
+        token = _share_token(request, share_id, password)
+        detail = _share_page(request, share_id, token, 1)
+    except QuarkRejected as exc:
+        message = exc.provider_message
+        if re.search(r"(提取码|访问码).*(错误|不正确|无效|不能为空)|(?:invalid|incorrect|wrong) passcode", message, re.I):
+            raise QuarkShareUnavailable("提取码不正确或缺失，请核对后再试。") from exc
+        if re.search(r"分享.*(失效|过期|取消|不存在)|share (?:expired|not found)", message, re.I):
+            raise QuarkShareUnavailable("夸克提示该分享已失效或不存在。") from exc
+        raise
     files = detail["data"]["list"]
     if not files:
         raise QuarkShareUnavailable("分享根目录没有可预览的文件。")
