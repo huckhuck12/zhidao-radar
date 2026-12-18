@@ -18,7 +18,6 @@ from waitress import serve
 
 import work_queue
 import config
-from answerer import Answerer
 from classifier import EMAIL_ADDRESS, EMAIL_INVITATION, QuestionClassifier
 from collection_job import CollectionJob
 from crawler import Question
@@ -42,7 +41,6 @@ logger = logging.getLogger(__name__)
 collection_lock = Lock()
 collection_job = None
 collection_thread = None
-preparation_thread = None
 collection_result = {}
 login_jobs = {}
 classifier = QuestionClassifier()
@@ -257,7 +255,6 @@ def detail():
         if _share_provider(row["share_url"]) == "quark":
             summary["share_attribution"] = "夸克拉新活动归属待核对"
         if row["source"] == "zhidao" and work_queue.ZHIDAO_QUESTION.fullmatch(row["url"]):
-            summary["baidu_login"] = bool(BAIDU_STATE_PATH.exists() or config.load().get("baidu_cookie"))
             summary["answer_unconfirmed"] = question_state(row) == "pending" and work_queue.answer_submission_started(row["url"])
     return jsonify(summary)
 
@@ -366,45 +363,6 @@ def preview_first(candidates, excluded, account, *, report_failure=False):
     raise QuarkError("没有找到可读取的候选。可以换关键词或粘贴夸克分享。")
 
 
-def prepare_queued_questions():
-    global preparation_thread
-    while True:
-        with collection_lock:
-            row = next((row for row in work_queue.list_requests() if row["preparation"] == "queued"
-                        and question_state(row) == "pending" and not row["share_url"]), None)
-            if row is None:
-                preparation_thread = None
-                return
-        try:
-            account = quark_account()
-            if not account:
-                raise QuarkError("请先绑定夸克账号，再重试准备。")
-            existing = _share_provider(row["candidate"]) == "quark"
-            if existing:
-                candidates = [{"url": row["candidate"], "password": row["candidate_password"], "title": row["title"]}]
-            else:
-                candidates = search_candidates(_resource_keyword(row["title"])[:200])
-            candidate, names, more = preview_first(candidates, [], account, report_failure=existing)
-            work_queue.finish_preparation(row["url"], result={
-                "snapshot": candidate_snapshot(row), "account": account, "candidate": candidate,
-                "names": names, "more": more,
-            })
-        except (PanSouError, QuarkError) as error:
-            work_queue.finish_preparation(row["url"], message=str(error))
-        except (httpx.HTTPError, OSError, sqlite3.Error, PlaywrightError, ValueError, TypeError, KeyError) as error:
-            logger.warning("Background preparation failed (%s)", type(error).__name__)
-            work_queue.finish_preparation(row["url"], message="暂时无法读取网盘结果，请重试。")
-
-
-def start_preparation():
-    global preparation_thread
-    with collection_lock:
-        if preparation_thread and preparation_thread.is_alive():
-            return
-        preparation_thread = Thread(target=prepare_queued_questions, daemon=True)
-        preparation_thread.start()
-
-
 def save_collected_rows(rows, tieba_invitations=False):
     questions = []
     for row in rows:
@@ -419,9 +377,7 @@ def save_collected_rows(rows, tieba_invitations=False):
         questions.append(Question(url=row["url"], title=title, snippet=snippet, source=row["source"],
                                   asked_at=row["asked_at"], answer_count=row["answer_count"]))
     if questions:
-        work_queue.record_requests(questions, prepare=not tieba_invitations)
-        if not tieba_invitations:
-            start_preparation()
+        work_queue.record_requests(questions)
     return len(questions)
 
 
@@ -536,21 +492,13 @@ def update_review(body, row):
         return jsonify(ok=True)
     if state != "pending":
         abort(409, "问题已处理，请返回列表。")
-    if operation == "prepare":
-        if row["share_url"]:
-            abort(409, "问题已有回答草稿。")
-        work_queue.queue_preparation(url)
-        start_preparation()
-        return jsonify(ok=True)
-    if operation == "publish_answer":
-        return publish_answer(body, row)
     if operation == "clear_unconfirmed_answer":
         if not work_queue.clear_unconfirmed_submission(url):
             abort(409, "没有可重试的提交，请重新打开问题。")
         return jsonify(ok=True)
     if operation == "answered":
-        if not row["share_url"] or not work_queue.record_answer(url, row["share_url"]):
-            abort(409, "没有可标记为已回答的草稿。")
+        if not work_queue.record_answer(url, row["share_url"]):
+            abort(409, "问题状态已变更，请重新打开。")
         return jsonify(ok=True)
     account = quark_account()
     if not account:
@@ -585,72 +533,7 @@ def update_review(body, row):
     abort(400, "未知操作。")
 
 
-def publish_answer(body, row):
-    url = row["url"]
-    match = work_queue.ZHIDAO_QUESTION.fullmatch(url)
-    if row["source"] != "zhidao" or not match:
-        abort(400, "工作台仅支持提交百度知道回答。")
-    draft = answer_draft(row)
-    if not draft or body.get("draft") != draft:
-        abort(409, "回答草稿已变化，请重新打开并审核。")
-    if work_queue.answer_submission_started(url):
-        abort(409, "已有提交等待核对，请打开原问题确认。")
-    settings = config.load()
-    cookie = settings.get("baidu_cookie", "")
-    if not BAIDU_STATE_PATH.exists() and not cookie:
-        abort(409, "请先登录百度。")
-    answerer = Answerer(cookie=cookie, headless=True, max_per_question=1,
-                        storage_state_path=str(BAIDU_STATE_PATH), log_callback=logger.info)
-    try:
-        try:
-            answerer.start()
-        except (PlaywrightError, OSError, ValueError) as exc:
-            logger.warning("Baidu answer browser startup failed qid=%s type=%s", match[1], type(exc).__name__)
-            return jsonify(error="服务器无法启动百度答题浏览器，请稍后重试。"), 503
-        result = answerer.answer(
-            f"https://zhidao.baidu.com/question/{match[1]}.html", match[1], draft,
-            before_submit=lambda: work_queue.reserve_answer_submission(url, row["share_url"]),
-        )
-    finally:
-        answerer.stop()
-    if result.success and work_queue.record_answer(url, row["share_url"]):
-        return jsonify(ok=True)
-    if work_queue.answer_submission_started(url):
-        logger.warning("Baidu answer unconfirmed qid=%s reason=%s",
-                       match[1], result.failure_reason or "record_answer")
-        messages = {
-            "submit_request_missing": "工作台没有检测到百度发出这条回答的提交请求。",
-            "submit_response_missing": "检测到百度的提交请求，但未取得一份完整且唯一的响应。",
-            "submit_http_error": "百度提交接口返回了 HTTP 错误。",
-            "submit_rejected": "百度提交接口返回了错误码。",
-            "submit_acknowledged": "百度提交接口返回成功码，页面尚无可确认的发布回执。",
-            "login_required": "提交时百度要求重新登录。",
-            "verification_required": "提交时百度要求安全验证。",
-        }
-        message = messages.get(result.failure_reason, "百度没有返回可确认的发布回执。")
-        if result.failure_detail:
-            message += f"（{result.failure_detail}）"
-        return jsonify(error=message + "请到原问题或「我的回答」核对。", unconfirmed=True), 409
-    reason = result.failure_reason
-    logger.warning("Baidu answer failed before submission qid=%s reason=%s", match[1], reason)
-    if reason == "question_changed":
-        return jsonify(error="问题状态已变更，请重新打开并核对。"), 409
-    messages = {
-        "answer_limit": "系统已有这条问题的答题记录。请打开原问题核对。",
-        "verification_required": "百度要求安全验证。请打开原问题，按百度的提示验证后继续。",
-        "login_required": "百度要求重新登录。请在工作台的账号设置中登录百度后重试。",
-        "open_question": "服务器未能打开百度原问题。请打开原问题检查页面是否可访问。",
-        "editor_missing": "百度页面没有显示答题输入框。请打开原问题，查看是否还能回答。",
-        "answer_editor": "工作台未能填写百度的答题输入框。请打开原问题发布。",
-        "submit_unavailable": "百度页面没有可用的提交按钮。请打开原问题查看。",
-        "submit_button": "工作台未能操作百度的提交按钮。请打开原问题查看。",
-        "existing_receipt": "百度页面已显示提交成功的提示。请打开原问题核对。",
-    }
-    return jsonify(error=messages.get(reason, "未能提交回答。请打开原问题核对。")), 422
-
-
 if __name__ == "__main__":
     logging.basicConfig(level=logging.INFO)
     logging.getLogger("httpx").setLevel(logging.WARNING)
-    start_preparation()
     serve(app, host="127.0.0.1", port=int(os.getenv("REVIEW_PORT", "8503")), threads=6)
